@@ -3,7 +3,7 @@
 //! Physical monitor handles never escape the DDC worker that opened them. Window
 //! messages and layered-window updates belong to a separate message-pump thread.
 
-use crate::overlay_animation::{blind_bands, OverlayFrame};
+use crate::overlay_animation::{BlindFrame, OverlayFrame};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -27,9 +27,9 @@ use windows_sys::Win32::{
     Graphics::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::{
-            CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayDevicesW, EnumDisplayMonitors,
-            GetMonitorInfoW, GetStockObject, SetRectRgn, SetWindowRgn, BLACK_BRUSH,
-            DISPLAY_DEVICEW, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW, RGN_DIFF, RGN_OR,
+            CombineRgn, CreatePolyPolygonRgn, CreateRectRgn, DeleteObject, EnumDisplayDevicesW,
+            EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, SetWindowRgn, BLACK_BRUSH,
+            DISPLAY_DEVICEW, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW, RGN_DIFF, WINDING,
         },
     },
     System::{
@@ -485,6 +485,47 @@ unsafe extern "system" fn overlay_proc(
 struct OwnedRegion(HRGN);
 
 impl OwnedRegion {
+    fn blinds(width: i32, height: i32, frame: BlindFrame) -> Result<Self, String> {
+        // One region for the whole frame, including any touching closed slats.
+        let mut points = [[POINT::default(); 4]; BlindFrame::COUNT];
+        let mut count = 0;
+        for slat in frame.slats(width, height) {
+            points[count] = [
+                POINT { x: 0, y: slat.top },
+                POINT {
+                    x: width,
+                    y: slat.top,
+                },
+                POINT {
+                    x: width - slat.right_inset,
+                    y: slat.bottom,
+                },
+                POINT {
+                    x: 0,
+                    y: slat.bottom,
+                },
+            ];
+            count += 1;
+        }
+        if count == 0 {
+            return Self::rectangle(0, 0, 0, 0);
+        }
+        let sizes = [4; BlindFrame::COUNT];
+        let region = unsafe {
+            CreatePolyPolygonRgn(
+                points.as_ptr().cast(),
+                sizes.as_ptr(),
+                count as i32,
+                WINDING,
+            )
+        };
+        if region.is_null() {
+            Err(win_error("计算百叶窗区域失败"))
+        } else {
+            Ok(Self(region))
+        }
+    }
+
     fn rectangle(left: i32, top: i32, right: i32, bottom: i32) -> Result<Self, String> {
         let region = unsafe { CreateRectRgn(left, top, right, bottom) };
         if region.is_null() {
@@ -605,21 +646,12 @@ fn foreground_cutout(overlay: HWND, bounds: &Rect) -> Option<Rect> {
 
 fn overlay_region(
     bounds: &Rect,
-    blinds: Option<u8>,
+    blinds: Option<BlindFrame>,
     cutout: Option<&Rect>,
 ) -> Result<OwnedRegion, String> {
     let (width, height) = overlay_dimensions(bounds).ok_or_else(|| "黑幕范围无效".to_owned())?;
-    let cover = if let Some(progress) = blinds {
-        let bands = OwnedRegion::rectangle(0, 0, 0, 0)?;
-        let slat = OwnedRegion::rectangle(0, 0, 0, 0)?;
-        for (top, bottom) in blind_bands(height, progress) {
-            if unsafe { SetRectRgn(slat.0, 0, top, width, bottom) } == 0
-                || unsafe { CombineRgn(bands.0, bands.0, slat.0, RGN_OR) } == 0
-            {
-                return Err(win_error("计算百叶窗区域失败"));
-            }
-        }
-        bands
+    let cover = if let Some(frame) = blinds {
+        OwnedRegion::blinds(width, height, frame)?
     } else {
         OwnedRegion::rectangle(0, 0, width, height)?
     };
@@ -636,7 +668,7 @@ fn overlay_region(
 #[derive(Default)]
 struct OverlayCoverage {
     bounds: Option<Rect>,
-    blinds: Option<u8>,
+    blinds: Option<BlindFrame>,
     show_active_window: bool,
     last_cutout: Option<Rect>,
     region_current: bool,
@@ -1468,6 +1500,47 @@ mod tests {
     }
 
     #[test]
+    fn perspective_blinds_slant_only_on_the_right_and_preserve_the_cutout() {
+        use crate::config::BlackoutStyle::{Blinds, PerspectiveBlinds};
+        let bounds = Rect {
+            left: -640,
+            top: 0,
+            right: 0,
+            bottom: 1600,
+        };
+        let hole = Rect {
+            left: 100,
+            top: 800,
+            right: 400,
+            bottom: 890,
+        };
+        let region = |style, progress| {
+            overlay_region(
+                &bounds,
+                OverlayFrame::new(style, progress).blinds,
+                Some(&hole),
+            )
+            .unwrap()
+        };
+        let flat = region(Blinds, 130);
+        let tilted = region(PerspectiveBlinds, 130);
+        let closing = region(PerspectiveBlinds, 184);
+        // The ninth slat is half open. Its top corner stays at the right
+        // edge, while the bottom corner moves right as the slat closes.
+        let inside = |r: &OwnedRegion, x, y| unsafe { PtInRegion(r.0, x, y) != 0 };
+        assert!(inside(&flat, 639, 836));
+        assert!(inside(&tilted, 635, 802));
+        assert!(!inside(&tilted, 615, 836));
+        assert!(inside(&closing, 615, 836));
+        assert!(inside(&tilted, 0, 836));
+        assert!(!inside(&tilted, 300, 836));
+        assert!(!inside(&closing, 300, 836));
+        for y in 0..400 {
+            assert!(inside(&closing, 639, y));
+        }
+    }
+
+    #[test]
     fn blinds_leave_the_foreground_open_and_clear_the_shape_on_completion() {
         use crate::config::BlackoutStyle;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1486,10 +1559,14 @@ mod tests {
             right: 500,
             bottom: 440,
         };
-        overlay_region(&bounds, Some(165), Some(&hole))
-            .unwrap()
-            .transfer_to_window(window.0)
-            .unwrap();
+        overlay_region(
+            &bounds,
+            OverlayFrame::new(BlackoutStyle::Blinds, 165).blinds,
+            Some(&hole),
+        )
+        .unwrap()
+        .transfer_to_window(window.0)
+        .unwrap();
         let readback = OwnedRegion::rectangle(0, 0, 0, 0).unwrap();
         assert_ne!(unsafe { GetWindowRgn(window.0, readback.0) }, 0);
         // The first rows are solid, the bottom slat is still closing.

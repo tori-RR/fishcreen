@@ -160,6 +160,17 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
         let draft = view.read(cx).draft();
         assert_eq!(draft.mode, Mode::Custom);
         assert_eq!(draft.custom_profile.blackout_style, BlackoutStyle::Blinds);
+        window.click("blackout-style", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            view.read(cx).draft().custom_profile.blackout_style,
+            BlackoutStyle::PerspectiveBlinds
+        );
         window.click("apply", cx);
     })
     .unwrap();
@@ -170,7 +181,7 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     applied.settings = edits.merge(applied.settings);
     assert_eq!(
         applied.settings.get_effective_profile().blackout_style,
-        BlackoutStyle::Blinds
+        BlackoutStyle::PerspectiveBlinds
     );
     reply.try_send(Ok((applied, false))).unwrap();
     cx.run_until_parked();

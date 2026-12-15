@@ -289,7 +289,8 @@ impl Settings {
         let blackout_style = picker(
             vec![
                 Choice(BlackoutStyle::Fade, "渐变黑屏（默认）".into()),
-                Choice(BlackoutStyle::Blinds, "百叶窗".into()),
+                Choice(BlackoutStyle::Blinds, "百叶窗-1".into()),
+                Choice(BlackoutStyle::PerspectiveBlinds, "百叶窗-2".into()),
                 Choice(BlackoutStyle::Instant, "直接黑屏".into()),
             ],
             &profile.blackout_style,

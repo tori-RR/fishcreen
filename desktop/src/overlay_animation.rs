@@ -7,7 +7,7 @@ impl BlackoutStyle {
     pub fn close_duration(self) -> Duration {
         match self {
             Self::Fade => Duration::from_secs(5),
-            Self::Blinds => Duration::from_millis(1400),
+            Self::Blinds | Self::PerspectiveBlinds => Duration::from_millis(1400),
             Self::Instant => Duration::ZERO,
         }
     }
@@ -16,17 +16,24 @@ impl BlackoutStyle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlayFrame {
     pub alpha: u8,
-    pub blinds: Option<u8>,
+    pub blinds: Option<BlindFrame>,
 }
 
 impl OverlayFrame {
     pub fn new(style: BlackoutStyle, progress: u8) -> Self {
         // Both endpoints share the normal rectangular overlay. Instant still
         // fades out on recovery, just like the old disabled fade switch.
-        if style == BlackoutStyle::Blinds && (1..255).contains(&progress) {
+        if matches!(
+            style,
+            BlackoutStyle::Blinds | BlackoutStyle::PerspectiveBlinds
+        ) && (1..255).contains(&progress)
+        {
             Self {
                 alpha: 255,
-                blinds: Some(progress),
+                blinds: Some(BlindFrame {
+                    progress,
+                    perspective: style == BlackoutStyle::PerspectiveBlinds,
+                }),
             }
         } else {
             Self {
@@ -37,23 +44,52 @@ impl OverlayFrame {
     }
 }
 
-/// Stagger the top edges through the first 46% of the timeline. Adjacent
-/// slats overlap in time, so the gaps widen toward the bottom. Sampling the
-/// same shape backwards also handles a wake halfway through closing.
-pub fn blind_bands(height: i32, progress: u8) -> impl Iterator<Item = (i32, i32)> {
-    const STAGGER: f64 = 0.46;
-    let count = height.clamp(1, 16);
-    let progress = f64::from(progress) / 255.0;
-    let edge = move |i: i32| (i64::from(height) * i64::from(i) / i64::from(count)) as i32;
-    (0..count).filter_map(move |i| {
-        let delay = STAGGER * f64::from(i) / f64::from((count - 1).max(1));
-        let t = ((progress - delay) / (1.0 - STAGGER)).clamp(0.0, 1.0);
-        let fraction = t * t * (3.0 - 2.0 * t);
-        let top = edge(i);
-        let pitch = edge(i + 1) - top;
-        let thickness = (f64::from(pitch) * fraction).round() as i32;
-        (thickness > 0).then_some((top, top + thickness))
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlindFrame {
+    progress: u8,
+    perspective: bool,
+}
+
+pub struct Slat {
+    pub top: i32,
+    pub bottom: i32,
+    pub right_inset: i32,
+}
+
+impl BlindFrame {
+    pub const COUNT: usize = 16;
+
+    /// Stagger the top edges through the first 46% of the timeline. Adjacent
+    /// slats overlap in time, so the gaps widen toward the bottom. Sampling the
+    /// same shape backwards also handles a wake halfway through closing.
+    pub fn slats(self, width: i32, height: i32) -> impl Iterator<Item = Slat> {
+        const STAGGER: f64 = 0.46;
+        let count = height.clamp(1, Self::COUNT as i32);
+        let progress = f64::from(self.progress) / 255.0;
+        let edge = move |i: i32| (i64::from(height) * i64::from(i) / i64::from(count)) as i32;
+        (0..count).filter_map(move |i| {
+            let delay = STAGGER * f64::from(i) / f64::from((count - 1).max(1));
+            let t = ((progress - delay) / (1.0 - STAGGER)).clamp(0.0, 1.0);
+            let fraction = t * t * (3.0 - 2.0 * t);
+            let top = edge(i);
+            let pitch = edge(i + 1) - top;
+            let thickness = (f64::from(pitch) * fraction).round() as i32;
+            // A slat pivots around its top edge. Its visible height is pitch *
+            // sin(angle), so its remaining depth is pitch * cos(angle). Project
+            // that depth leftwards at the free corner, using the unrounded height.
+            let right_inset = if self.perspective {
+                let depth = f64::from(pitch) * (1.0 - fraction * fraction).sqrt();
+                (0.82 * depth).round().min(f64::from(width - 1)) as i32
+            } else {
+                0
+            };
+            (thickness > 0).then_some(Slat {
+                top,
+                bottom: top + thickness,
+                right_inset,
+            })
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +197,57 @@ pub fn opacity_alpha(opacity: f64) -> u8 {
 mod tests {
     use super::*;
 
+    fn blind_bands(height: i32, progress: u8) -> impl Iterator<Item = (i32, i32)> {
+        BlindFrame {
+            progress,
+            perspective: false,
+        }
+        .slats(1440, height)
+        .map(|s| (s.top, s.bottom))
+    }
+
+    #[test]
+    fn perspective_only_rotates_the_right_edge_and_reverses_without_a_jump() {
+        use BlackoutStyle::{Blinds, PerspectiveBlinds};
+        assert_eq!(Blinds.close_duration(), PerspectiveBlinds.close_duration());
+        for progress in [0, 255] {
+            assert_eq!(
+                OverlayFrame::new(Blinds, progress),
+                OverlayFrame::new(PerspectiveBlinds, progress)
+            );
+        }
+        let slats = |style, progress| {
+            OverlayFrame::new(style, progress)
+                .blinds
+                .unwrap()
+                .slats(1440, 2560)
+        };
+        let mut last = [i32::MAX; BlindFrame::COUNT];
+        for progress in 1..255 {
+            for (i, (flat, tilted)) in slats(Blinds, progress)
+                .zip(slats(PerspectiveBlinds, progress))
+                .enumerate()
+            {
+                assert_eq!((flat.top, flat.bottom), (tilted.top, tilted.bottom));
+                assert_eq!(flat.right_inset, 0);
+                assert!((0..=last[i]).contains(&tilted.right_inset));
+                last[i] = tilted.right_inset;
+            }
+        }
+        let frame: Vec<_> = slats(PerspectiveBlinds, 165).collect();
+        assert_eq!(frame[0].right_inset, 0);
+        assert!(frame[8].right_inset > 0);
+        assert!(frame[15].right_inset > frame[8].right_inset);
+        let start = Instant::now();
+        let mut clock = OverlayAnimator::default();
+        clock.set_target(1., PerspectiveBlinds.close_duration(), start);
+        let wake = start + Duration::from_millis(700);
+        let before = clock.tick(wake).unwrap();
+        clock.set_target(0., Duration::from_millis(500), wake);
+        assert_eq!(clock.value_at(wake), before);
+        assert!(clock.tick(wake + Duration::from_millis(80)).unwrap() < before);
+    }
+
     #[test]
     fn blinds_close_from_top_to_bottom_with_overlapping_motion() {
         let bands: Vec<_> = blind_bands(2560, 165).collect();
@@ -213,7 +300,10 @@ mod tests {
             OverlayFrame::new(Blinds, progress),
             OverlayFrame {
                 alpha: 255,
-                blinds: Some(128)
+                blinds: Some(BlindFrame {
+                    progress: 128,
+                    perspective: false
+                })
             }
         );
         let recovery = Duration::from_millis(500);

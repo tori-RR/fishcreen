@@ -28,6 +28,7 @@ pub enum BlackoutStyle {
     #[default]
     Fade,
     Blinds,
+    PerspectiveBlinds,
     Instant,
 }
 
@@ -239,6 +240,7 @@ fn parse_settings(text: &str) -> AppSettings {
         .as_deref()
     {
         Some("blinds") => BlackoutStyle::Blinds,
+        Some("perspectiveblinds") => BlackoutStyle::PerspectiveBlinds,
         Some("instant") => BlackoutStyle::Instant,
         Some("fade") => BlackoutStyle::Fade,
         _ => {
@@ -402,6 +404,7 @@ mod tests {
                 "CustomBlackoutStyle=bLiNdS\nCustomBlackoutFadeEnabled=False",
                 Blinds,
             ),
+            ("CustomBlackoutStyle=PerspectiveBlinds", PerspectiveBlinds),
         ] {
             let settings = parse_settings(text);
             assert_eq!(settings.custom_profile.blackout_style, style);
