@@ -1,6 +1,60 @@
+use crate::config::BlackoutStyle;
 use std::time::{Duration, Instant};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+impl BlackoutStyle {
+    pub fn close_duration(self) -> Duration {
+        match self {
+            Self::Fade => Duration::from_secs(5),
+            Self::Blinds => Duration::from_millis(1400),
+            Self::Instant => Duration::ZERO,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayFrame {
+    pub alpha: u8,
+    pub blinds: Option<u8>,
+}
+
+impl OverlayFrame {
+    pub fn new(style: BlackoutStyle, progress: u8) -> Self {
+        // Both endpoints share the normal rectangular overlay. Instant still
+        // fades out on recovery, just like the old disabled fade switch.
+        if style == BlackoutStyle::Blinds && (1..255).contains(&progress) {
+            Self {
+                alpha: 255,
+                blinds: Some(progress),
+            }
+        } else {
+            Self {
+                alpha: progress,
+                blinds: None,
+            }
+        }
+    }
+}
+
+/// Stagger the top edges through the first 46% of the timeline. Adjacent
+/// slats overlap in time, so the gaps widen toward the bottom. Sampling the
+/// same shape backwards also handles a wake halfway through closing.
+pub fn blind_bands(height: i32, progress: u8) -> impl Iterator<Item = (i32, i32)> {
+    const STAGGER: f64 = 0.46;
+    let count = height.clamp(1, 16);
+    let progress = f64::from(progress) / 255.0;
+    let edge = move |i: i32| (i64::from(height) * i64::from(i) / i64::from(count)) as i32;
+    (0..count).filter_map(move |i| {
+        let delay = STAGGER * f64::from(i) / f64::from((count - 1).max(1));
+        let t = ((progress - delay) / (1.0 - STAGGER)).clamp(0.0, 1.0);
+        let fraction = t * t * (3.0 - 2.0 * t);
+        let top = edge(i);
+        let pitch = edge(i + 1) - top;
+        let thickness = (f64::from(pitch) * fraction).round() as i32;
+        (thickness > 0).then_some((top, top + thickness))
+    })
+}
 
 #[derive(Clone, Copy)]
 struct Transition {
@@ -106,6 +160,73 @@ pub fn opacity_alpha(opacity: f64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blinds_close_from_top_to_bottom_with_overlapping_motion() {
+        let bands: Vec<_> = blind_bands(2560, 165).collect();
+        assert_eq!(bands.len(), 16);
+        assert_eq!(bands[0], (0, 160));
+        assert_eq!(bands[2], (320, 480));
+        let thickness: Vec<_> = bands.iter().map(|(a, b)| b - a).collect();
+        assert!(thickness.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!(thickness[3] > thickness[8] && thickness[8] > thickness[15]);
+        assert!(thickness[15] > 0);
+    }
+
+    #[test]
+    fn blinds_grow_monotonically_and_cover_every_row_at_full_closure() {
+        for height in [1, 15, 1080, 1441, 2560] {
+            let mut previous = vec![false; height as usize];
+            for progress in 0..=255 {
+                let mut rows = vec![false; height as usize];
+                for (top, bottom) in blind_bands(height, progress) {
+                    let band = &mut rows[top as usize..bottom as usize];
+                    assert!(!band.is_empty() && !band.contains(&true));
+                    band.fill(true);
+                }
+                if progress == 0 {
+                    assert!(!rows.contains(&true));
+                }
+                assert!(previous.iter().zip(&rows).all(|(&old, &new)| !old || new));
+                previous = rows;
+            }
+            assert!(!previous.contains(&false));
+        }
+    }
+
+    #[test]
+    fn blinds_reverse_from_the_current_geometry_and_end_on_plain_frames() {
+        use BlackoutStyle::{Blinds, Fade};
+        assert_eq!(Fade.close_duration(), Duration::from_secs(5));
+        assert_eq!(BlackoutStyle::Instant.close_duration(), Duration::ZERO);
+        assert_eq!(
+            OverlayFrame::new(BlackoutStyle::Instant, 128),
+            OverlayFrame::new(Fade, 128)
+        );
+        assert_eq!(OverlayFrame::new(Blinds, 255), OverlayFrame::new(Fade, 255));
+        let mut animator = OverlayAnimator::default();
+        let now = Instant::now();
+        let halfway = now + Blinds.close_duration() / 2;
+        animator.set_target(1., Blinds.close_duration(), now);
+        let progress = opacity_alpha(animator.tick(halfway).unwrap());
+        assert_eq!(
+            OverlayFrame::new(Blinds, progress),
+            OverlayFrame {
+                alpha: 255,
+                blinds: Some(128)
+            }
+        );
+        let recovery = Duration::from_millis(500);
+        animator.set_target(0., recovery, halfway);
+        assert_eq!(opacity_alpha(animator.value_at(halfway)), progress);
+        assert_eq!(
+            opacity_alpha(animator.tick(halfway + recovery / 2).unwrap()),
+            64
+        );
+        assert_eq!(animator.tick(halfway + recovery), Some(0.));
+        assert_eq!(OverlayFrame::new(Blinds, 0), OverlayFrame::new(Fade, 0));
+        assert!(animator.next_deadline().is_none());
+    }
 
     #[test]
     fn five_second_fade_advances_independently_of_cursor_sampling() {

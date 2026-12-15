@@ -23,6 +23,14 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum BlackoutStyle {
+    #[default]
+    Fade,
+    Blinds,
+    Instant,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Profile {
@@ -33,7 +41,7 @@ pub struct Profile {
     pub brightness_recovery_frames: u32,
     pub brightness_fade_duration_milliseconds: u32,
     pub brightness_fade_enabled: bool,
-    pub blackout_fade_enabled: bool,
+    pub blackout_style: BlackoutStyle,
     pub brightness_fade_frames: u32,
     pub brightness_fade_exponent: f64,
 }
@@ -54,7 +62,7 @@ impl Profile {
             brightness_recovery_frames: 5,
             brightness_fade_duration_milliseconds: 300,
             brightness_fade_enabled: true,
-            blackout_fade_enabled: true,
+            blackout_style: BlackoutStyle::Fade,
             brightness_fade_frames: 30,
             brightness_fade_exponent: 2.4,
         }
@@ -62,7 +70,7 @@ impl Profile {
 
     pub fn movie() -> Self {
         Self {
-            blackout_fade_enabled: false,
+            blackout_style: BlackoutStyle::Instant,
             ..Self::daily()
         }
     }
@@ -226,11 +234,20 @@ fn parse_settings(text: &str) -> AppSettings {
     {
         p.brightness_fade_enabled = value;
     }
-    if let Some(value) =
-        get(&["CustomBlackoutFadeEnabled", "BlackoutFadeEnabled"]).and_then(parse_bool)
+    p.blackout_style = match get(&["CustomBlackoutStyle"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
     {
-        p.blackout_fade_enabled = value;
-    }
+        Some("blinds") => BlackoutStyle::Blinds,
+        Some("instant") => BlackoutStyle::Instant,
+        Some("fade") => BlackoutStyle::Fade,
+        _ => {
+            match get(&["CustomBlackoutFadeEnabled", "BlackoutFadeEnabled"]).and_then(parse_bool) {
+                Some(false) => BlackoutStyle::Instant,
+                _ => BlackoutStyle::Fade,
+            }
+        }
+    };
     if let Some(value) = get(&["CustomBrightnessFadeExponent"]).and_then(|v| v.parse().ok()) {
         p.brightness_fade_exponent = value;
     }
@@ -279,6 +296,7 @@ fn settings_text(settings: &AppSettings) -> String {
             "CustomBlackoutRecoveryMilliseconds={}\r\nCustomBrightnessRecoveryMilliseconds={}\r\n",
             "CustomBrightnessRecoveryFrames={}\r\nCustomBrightnessFadeDurationMilliseconds={}\r\n",
             "CustomBrightnessFadeEnabled={}\r\nCustomBlackoutFadeEnabled={}\r\n",
+            "CustomBlackoutStyle={:?}\r\n",
             "CustomBrightnessFadeFrames={}\r\nCustomBrightnessFadeExponent={:.1}\r\n"
         ),
         settings.target_stable_id,
@@ -292,7 +310,8 @@ fn settings_text(settings: &AppSettings) -> String {
         p.brightness_recovery_frames,
         p.brightness_fade_duration_milliseconds,
         p.brightness_fade_enabled,
-        p.blackout_fade_enabled,
+        p.blackout_style != BlackoutStyle::Instant,
+        p.blackout_style,
         p.brightness_fade_frames,
         p.brightness_fade_exponent,
     )
@@ -367,6 +386,33 @@ pub fn log_error(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blackout_style_migrates_the_switch_and_round_trips_all_choices() {
+        use BlackoutStyle::*;
+        for (text, style) in [
+            ("", Fade),
+            ("BlackoutFadeEnabled=True", Fade),
+            ("CustomBlackoutFadeEnabled=False", Instant),
+            (
+                "CustomBlackoutStyle=unknown\nBlackoutFadeEnabled=False",
+                Instant,
+            ),
+            (
+                "CustomBlackoutStyle=bLiNdS\nCustomBlackoutFadeEnabled=False",
+                Blinds,
+            ),
+        ] {
+            let settings = parse_settings(text);
+            assert_eq!(settings.custom_profile.blackout_style, style);
+            let saved = settings_text(&settings);
+            assert!(saved.contains(&format!(
+                "CustomBlackoutFadeEnabled={}\r\n",
+                style != Instant
+            )));
+            assert_eq!(parse_settings(&saved), settings);
+        }
+    }
 
     #[test]
     fn ipc_profile_rejects_fractional_integer_fields_before_normalization() {
@@ -490,7 +536,10 @@ mod tests {
             settings.custom_profile.brightness_recovery_milliseconds,
             800
         );
-        assert!(!settings.custom_profile.blackout_fade_enabled);
+        assert_eq!(
+            settings.custom_profile.blackout_style,
+            BlackoutStyle::Instant
+        );
         let persisted = settings_text(&settings);
         assert!(persisted.contains("ShowActiveWindow=true\r\n"));
         assert_eq!(parse_settings(&persisted), settings);

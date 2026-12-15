@@ -2,7 +2,7 @@ use crate::{
     brightness_transition::{run_transition, RealClock, TimingPolicy},
     config::{self, AppSettings, Mode, Profile},
     native::{self, BrightnessHandle, Monitor, Overlay, Rect},
-    overlay_animation::{opacity_alpha, OverlayAnimator},
+    overlay_animation::{opacity_alpha, OverlayAnimator, OverlayFrame},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -580,11 +580,7 @@ impl Controller {
                 self.overlay_animation.set_target(1.0, Duration::ZERO, now);
             }
         } else if idle_ms >= profile.idle_blackout_milliseconds as u64 {
-            let duration = if profile.blackout_fade_enabled {
-                Duration::from_secs(5)
-            } else {
-                Duration::ZERO
-            };
+            let duration = profile.blackout_style.close_duration();
             let threshold = self.last_movement
                 + Duration::from_millis(profile.idle_blackout_milliseconds as u64);
             self.overlay_animation.set_target(1.0, duration, threshold);
@@ -712,7 +708,7 @@ impl Controller {
         }
         match self.overlay.cover(
             target.bounds.clone(),
-            opacity,
+            OverlayFrame::new(self.settings.get_effective_profile().blackout_style, alpha),
             self.settings.show_active_window,
         ) {
             Ok(()) => {

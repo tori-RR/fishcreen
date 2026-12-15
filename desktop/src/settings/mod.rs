@@ -4,7 +4,7 @@ pub(crate) mod theme;
 mod view;
 
 use crate::{
-    config::{AppSettings, Mode, Profile, ThemeMode},
+    config::{AppSettings, BlackoutStyle, Mode, Profile, ThemeMode},
     engine::{Engine, Snapshot},
     native::{self, Monitor},
     tray::{Event, Operation, MODES},
@@ -240,6 +240,7 @@ struct Settings {
     edits: Edits,
     target: Picker<String>,
     mode: Picker<Mode>,
+    blackout_style: Picker<BlackoutStyle>,
     appearance: Picker<ThemeMode>,
     numbers: Vec<Number>,
     sender: Sender<Event>,
@@ -284,6 +285,17 @@ impl Settings {
             window,
             cx,
         );
+        let profile = Self::profile(settings);
+        let blackout_style = picker(
+            vec![
+                Choice(BlackoutStyle::Fade, "渐变黑屏（默认）".into()),
+                Choice(BlackoutStyle::Blinds, "百叶窗".into()),
+                Choice(BlackoutStyle::Instant, "直接黑屏".into()),
+            ],
+            &profile.blackout_style,
+            window,
+            cx,
+        );
         let appearance = picker(
             vec![
                 Choice(ThemeMode::System, "跟随系统".into()),
@@ -320,6 +332,15 @@ impl Settings {
                     this.sync(window, cx);
                 }
             }),
+            cx.subscribe_in(&blackout_style, window, |this, _, event, window, cx| {
+                if let SelectEvent::Confirm(Some(style)) = event {
+                    let mut profile = Self::profile(&this.draft());
+                    if profile.blackout_style != *style {
+                        profile.blackout_style = *style;
+                        this.custom(profile, window, cx);
+                    }
+                }
+            }),
             cx.subscribe_in(&appearance, window, |this, _, event, window, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     this.edits.theme = Some(*value);
@@ -332,7 +353,6 @@ impl Settings {
                 theme::apply(this.draft().theme_mode, window, cx);
             }),
         ];
-        let profile = Self::profile(settings);
         let numbers = FIELDS
             .iter()
             .map(|spec| {
@@ -385,6 +405,7 @@ impl Settings {
             edits: Edits::default(),
             target,
             mode,
+            blackout_style,
             appearance,
             numbers,
             sender,
@@ -475,6 +496,11 @@ impl Settings {
             });
         }
         let p = Self::profile(draft);
+        if self.blackout_style.read(cx).selected_value() != Some(&p.blackout_style) {
+            self.blackout_style.update(cx, |state, cx| {
+                state.set_selected_value(&p.blackout_style, window, cx)
+            });
+        }
         for n in &mut self.numbers {
             let ticks = n.spec.ticks(&p) as f32;
             if n.slider.read(cx).value() != SliderValue::Single(ticks) {

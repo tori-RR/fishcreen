@@ -369,15 +369,17 @@ impl Settings {
                             this.changed(cx);
                         },
                     ),
-                    toggle(
-                        "blackout-fade",
-                        "黑幕渐变",
-                        p.blackout_fade_enabled,
-                        |this, v, window, cx| {
-                            let mut profile = Self::profile(&this.draft());
-                            profile.blackout_fade_enabled = v;
-                            this.custom(profile, window, cx);
-                        },
+                    row(
+                        "熄屏样式",
+                        None,
+                        div().w(width).flex_shrink_0().child(
+                            Select::new(&self.blackout_style)
+                                .id("blackout-style")
+                                .accessibility_label("熄屏样式")
+                                .w_full()
+                                .disabled(self.busy),
+                        ),
+                        false,
                     ),
                     number(Field::Uncover),
                 ],

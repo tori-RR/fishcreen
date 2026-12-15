@@ -129,6 +129,65 @@ fn settings_controls_and_failed_submission_keep_the_draft(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
+    use super::BlackoutStyle;
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(1800.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("blackout-style").bounds().left(),
+            window.find("theme").bounds().left()
+        );
+        assert_eq!(
+            view.read(cx).blackout_style.read(cx).selected_value(),
+            Some(&BlackoutStyle::Fade)
+        );
+        window.click("blackout-style", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let draft = view.read(cx).draft();
+        assert_eq!(draft.mode, Mode::Custom);
+        assert_eq!(draft.custom_profile.blackout_style, BlackoutStyle::Blinds);
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), Some(reply)) = rx.try_recv().unwrap() else {
+        panic!("expected profile update");
+    };
+    let mut applied = sample();
+    applied.settings = edits.merge(applied.settings);
+    assert_eq!(
+        applied.settings.get_effective_profile().blackout_style,
+        BlackoutStyle::Blinds
+    );
+    reply.try_send(Ok((applied, false))).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).dirty());
+        let mut movie = sample();
+        movie.settings.mode = Mode::Movie;
+        view.update(cx, |s, cx| s.refresh(movie, false, false, window, cx));
+        assert_eq!(
+            view.read(cx).blackout_style.read(cx).selected_value(),
+            Some(&BlackoutStyle::Instant)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(420.), px(520.)), |window, cx| {

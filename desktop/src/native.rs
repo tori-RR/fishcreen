@@ -3,6 +3,7 @@
 //! Physical monitor handles never escape the DDC worker that opened them. Window
 //! messages and layered-window updates belong to a separate message-pump thread.
 
+use crate::overlay_animation::{blind_bands, OverlayFrame};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -27,8 +28,8 @@ use windows_sys::Win32::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::{
             CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayDevicesW, EnumDisplayMonitors,
-            GetMonitorInfoW, GetStockObject, SetWindowRgn, BLACK_BRUSH, DISPLAY_DEVICEW, HDC,
-            HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW, RGN_DIFF,
+            GetMonitorInfoW, GetStockObject, SetRectRgn, SetWindowRgn, BLACK_BRUSH,
+            DISPLAY_DEVICEW, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW, RGN_DIFF, RGN_OR,
         },
     },
     System::{
@@ -380,7 +381,12 @@ impl Drop for BrightnessHandle {
 }
 
 enum OverlayCommand {
-    Cover(Rect, f64, bool, mpsc::SyncSender<Result<(), String>>),
+    Cover(
+        Rect,
+        OverlayFrame,
+        bool,
+        mpsc::SyncSender<Result<(), String>>,
+    ),
     Hide(mpsc::SyncSender<Result<(), String>>),
     Stop,
 }
@@ -597,13 +603,32 @@ fn foreground_cutout(overlay: HWND, bounds: &Rect) -> Option<Rect> {
     )
 }
 
-fn cutout_region(bounds: &Rect, cutout: &Rect) -> Result<OwnedRegion, String> {
+fn overlay_region(
+    bounds: &Rect,
+    blinds: Option<u8>,
+    cutout: Option<&Rect>,
+) -> Result<OwnedRegion, String> {
     let (width, height) = overlay_dimensions(bounds).ok_or_else(|| "黑幕范围无效".to_owned())?;
-    let cover = OwnedRegion::rectangle(0, 0, width, height)?;
-    let hole = OwnedRegion::rectangle(cutout.left, cutout.top, cutout.right, cutout.bottom)?;
-    // NULLREGION (1) is valid: a maximized foreground window can fill the screen.
-    if unsafe { CombineRgn(cover.0, cover.0, hole.0, RGN_DIFF) } == 0 {
-        return Err(win_error("计算黑幕覆盖区域失败"));
+    let cover = if let Some(progress) = blinds {
+        let bands = OwnedRegion::rectangle(0, 0, 0, 0)?;
+        let slat = OwnedRegion::rectangle(0, 0, 0, 0)?;
+        for (top, bottom) in blind_bands(height, progress) {
+            if unsafe { SetRectRgn(slat.0, 0, top, width, bottom) } == 0
+                || unsafe { CombineRgn(bands.0, bands.0, slat.0, RGN_OR) } == 0
+            {
+                return Err(win_error("计算百叶窗区域失败"));
+            }
+        }
+        bands
+    } else {
+        OwnedRegion::rectangle(0, 0, width, height)?
+    };
+    if let Some(cutout) = cutout {
+        let hole = OwnedRegion::rectangle(cutout.left, cutout.top, cutout.right, cutout.bottom)?;
+        // NULLREGION (1) is valid: a maximized foreground window can fill the screen.
+        if unsafe { CombineRgn(cover.0, cover.0, hole.0, RGN_DIFF) } == 0 {
+            return Err(win_error("计算黑幕覆盖区域失败"));
+        }
     }
     Ok(cover)
 }
@@ -611,6 +636,7 @@ fn cutout_region(bounds: &Rect, cutout: &Rect) -> Result<OwnedRegion, String> {
 #[derive(Default)]
 struct OverlayCoverage {
     bounds: Option<Rect>,
+    blinds: Option<u8>,
     show_active_window: bool,
     last_cutout: Option<Rect>,
     region_current: bool,
@@ -645,6 +671,7 @@ impl OverlayCoverage {
         self.stop_tracking(window);
         self.clear_render_cache();
         self.bounds = None;
+        self.blinds = None;
         self.show_active_window = false;
         self.region_current = false;
         self.last_refresh_error = None;
@@ -672,9 +699,9 @@ impl OverlayCoverage {
         if self.region_current && self.last_cutout == cutout {
             return Ok(());
         }
-        if let Some(hole) = &cutout {
-            let applied =
-                cutout_region(bounds, hole).and_then(|region| region.transfer_to_window(window));
+        if self.blinds.is_some() || cutout.is_some() {
+            let applied = overlay_region(bounds, self.blinds, cutout.as_ref())
+                .and_then(|region| region.transfer_to_window(window));
             if let Err(error) = applied {
                 // Do not leave a stale opening on a previous foreground window.
                 let _ = self.clear_region(window);
@@ -710,26 +737,28 @@ impl OverlayCoverage {
 fn cover_window(
     window: HWND,
     bounds: Rect,
-    opacity: f64,
+    frame: OverlayFrame,
     show_active_window: bool,
     coverage: &mut OverlayCoverage,
 ) -> Result<(), String> {
-    let dimensions = overlay_dimensions(&bounds);
-    if !opacity.is_finite() || dimensions.is_none() {
+    let Some((width, height)) = overlay_dimensions(&bounds) else {
         coverage.hide(window);
-        return Err("黑幕范围或透明度无效".to_owned());
-    }
-    if opacity <= 0.0 {
+        return Err("黑幕范围无效".to_owned());
+    };
+    if frame.alpha == 0 {
         coverage.hide(window);
         return Ok(());
     }
-    let (width, height) = dimensions.unwrap();
     if coverage.bounds.as_ref() != Some(&bounds) {
         // A new monitor has a different local region coordinate space.
         unsafe { ShowWindow(window, SW_HIDE) };
         coverage.region_current = false;
     }
     coverage.bounds = Some(bounds.clone());
+    if coverage.blinds != frame.blinds {
+        coverage.blinds = frame.blinds;
+        coverage.region_current = false;
+    }
     coverage.show_active_window = show_active_window;
     if !show_active_window {
         coverage.stop_tracking(window);
@@ -747,7 +776,7 @@ fn cover_window(
         }
         coverage.tracking = true;
     }
-    let alpha = crate::overlay_animation::opacity_alpha(opacity);
+    let alpha = frame.alpha;
     if coverage.needs_alpha_update(alpha) {
         if unsafe { SetLayeredWindowAttributes(window, 0, alpha, LWA_ALPHA) } == 0 {
             let error = win_error("更新黑幕透明度失败");
@@ -838,11 +867,11 @@ fn overlay_thread(
         if message.message == OVERLAY_MESSAGE {
             while let Ok(command) = receiver.try_recv() {
                 match command {
-                    OverlayCommand::Cover(bounds, opacity, show_active_window, response) => {
+                    OverlayCommand::Cover(bounds, frame, show_active_window, response) => {
                         let _ = response.send(cover_window(
                             window,
                             bounds,
-                            opacity,
+                            frame,
                             show_active_window,
                             &mut coverage,
                         ));
@@ -910,14 +939,14 @@ impl Overlay {
     pub fn cover(
         &self,
         bounds: Rect,
-        opacity: f64,
+        frame: OverlayFrame,
         show_active_window: bool,
     ) -> Result<(), String> {
         let (response, result) = mpsc::sync_channel(1);
         self.sender
             .send(OverlayCommand::Cover(
                 bounds,
-                opacity,
+                frame,
                 show_active_window,
                 response,
             ))
@@ -1439,6 +1468,75 @@ mod tests {
     }
 
     #[test]
+    fn blinds_leave_the_foreground_open_and_clear_the_shape_on_completion() {
+        use crate::config::BlackoutStyle;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetLayeredWindowAttributes, GWL_EXSTYLE,
+        };
+        let window = HiddenWindow::new();
+        let bounds = Rect {
+            left: -640,
+            top: 0,
+            right: 0,
+            bottom: 480,
+        };
+        let hole = Rect {
+            left: 100,
+            top: 10,
+            right: 500,
+            bottom: 440,
+        };
+        overlay_region(&bounds, Some(165), Some(&hole))
+            .unwrap()
+            .transfer_to_window(window.0)
+            .unwrap();
+        let readback = OwnedRegion::rectangle(0, 0, 0, 0).unwrap();
+        assert_ne!(unsafe { GetWindowRgn(window.0, readback.0) }, 0);
+        // The first rows are solid, the bottom slat is still closing.
+        assert_ne!(unsafe { PtInRegion(readback.0, 50, 29) }, 0);
+        assert_eq!(unsafe { PtInRegion(readback.0, 300, 29) }, 0);
+        assert_ne!(unsafe { PtInRegion(readback.0, 300, 451) }, 0);
+        assert_eq!(unsafe { PtInRegion(readback.0, 300, 479) }, 0);
+        // Exercise the layered window path without positioning or showing it.
+        unsafe {
+            let style = GetWindowLongPtrW(window.0, GWL_EXSTYLE);
+            SetWindowLongPtrW(window.0, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
+        }
+        let mut coverage = OverlayCoverage {
+            positioned_bounds: Some(bounds.clone()),
+            ..Default::default()
+        };
+        let mut draw = |progress| {
+            cover_window(
+                window.0,
+                bounds.clone(),
+                OverlayFrame::new(BlackoutStyle::Blinds, progress),
+                false,
+                &mut coverage,
+            )
+            .unwrap();
+        };
+        draw(165);
+        let mut alpha = 0;
+        assert_ne!(
+            unsafe { GetLayeredWindowAttributes(window.0, null_mut(), &mut alpha, null_mut()) },
+            0
+        );
+        assert_eq!(alpha, 255);
+        assert_ne!(unsafe { GetWindowRgn(window.0, readback.0) }, 0);
+        assert_ne!(unsafe { PtInRegion(readback.0, 300, 15) }, 0);
+        assert_eq!(unsafe { PtInRegion(readback.0, 300, 479) }, 0);
+        draw(255);
+        assert_eq!(unsafe { GetWindowRgn(window.0, readback.0) }, 0);
+        draw(165);
+        assert_ne!(unsafe { GetWindowRgn(window.0, readback.0) }, 0);
+        assert_eq!(unsafe { PtInRegion(readback.0, 300, 479) }, 0);
+        draw(0);
+        assert!(coverage.blinds.is_none());
+        assert_eq!(unsafe { IsWindowVisible(window.0) }, 0);
+    }
+
+    #[test]
     fn hidden_native_region_preserves_cutout_full_restore_and_timer_cleanup() {
         // This test never shows, activates, moves or focuses a window.
         let foreground_before = unsafe { GetForegroundWindow() };
@@ -1455,7 +1553,7 @@ mod tests {
             right: 500,
             bottom: 400,
         };
-        cutout_region(&bounds, &hole)
+        overlay_region(&bounds, None, Some(&hole))
             .unwrap()
             .transfer_to_window(window.0)
             .unwrap();
@@ -1466,14 +1564,15 @@ mod tests {
         assert_ne!(unsafe { PtInRegion(readback.0, 600, 450) }, 0);
 
         // A foreground window filling the entire monitor leaves an empty region.
-        cutout_region(
+        overlay_region(
             &bounds,
-            &Rect {
+            None,
+            Some(&Rect {
                 left: 0,
                 top: 0,
                 right: 640,
                 bottom: 480,
-            },
+            }),
         )
         .unwrap()
         .transfer_to_window(window.0)
