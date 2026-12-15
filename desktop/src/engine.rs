@@ -35,6 +35,7 @@ pub struct Snapshot {
     pub settings: AppSettings,
     pub monitors: Vec<Monitor>,
     pub status: String,
+    pub screen_status: std::collections::HashMap<String, String>,
     pub brightness_dimmed: bool,
     pub overlay_opacity: f64,
     pub recovery_requires_confirmation: Option<String>,
@@ -120,6 +121,7 @@ impl Engine {
             settings: settings.clone(),
             monitors,
             status: "正在启动 Rust 调光核心…".into(),
+            screen_status: Default::default(),
             brightness_dimmed: false,
             overlay_opacity: 0.0,
             recovery_requires_confirmation: None,
@@ -159,13 +161,6 @@ impl Engine {
         result
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "应用设置超时，请稍后重试".to_string())?
-    }
-
-    pub fn set_mode(&self, mode: Mode) -> Result<(), String> {
-        let mut settings = self.snapshot().settings;
-        settings.mode = mode;
-        settings.selected_preset = None;
-        self.apply_settings(settings)
     }
 
     pub fn preview_blackout(&self, request: PreviewRequest) {
@@ -307,39 +302,22 @@ impl Runtime {
 
     fn apply(&mut self, mut settings: AppSettings) -> Result<(), String> {
         settings.normalize();
-        // Library edits do not interrupt dimming or reset idle timers.
-        let mut previous = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settings
-            .clone();
-        if previous.presets != settings.presets {
-            previous.replace_presets(settings.presets.clone());
-            if previous == settings {
-                config::save(&settings)?;
-                for panel in &mut self.panels {
-                    panel.settings.clone_from(&settings);
-                }
-                self.shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .settings = settings;
-                return Ok(());
-            }
-        }
         let added = self.prepare(&settings)?;
         config::save(&settings)?;
         for panel in &mut self.panels {
-            panel.restore();
-            panel.active = settings
-                .targets()
-                .any(|id| panel.id.eq_ignore_ascii_case(id));
-            panel.window_policy = native::WindowPolicy::new(&settings);
-            panel.settings = settings.clone();
-            if !panel.may_need_restore {
-                panel.status(mode_status(settings.mode));
+            let next = settings.for_screen(&panel.id);
+            let changed = panel.active != next.enabled
+                || panel.settings.screen != next.screen
+                || panel.settings.get_effective_profile() != next.get_effective_profile();
+            if changed {
+                panel.restore();
+                panel.active = next.enabled;
+                panel.window_policy = native::WindowPolicy::new(&next);
+                if !panel.may_need_restore {
+                    panel.status(mode_status(next.mode));
+                }
             }
+            panel.settings = next;
         }
         self.panels.extend(added);
         self.shared
@@ -351,9 +329,32 @@ impl Runtime {
         Ok(())
     }
 
+    fn register_screens(&self, monitors: &[native::Monitor]) {
+        let mut settings = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings
+            .clone();
+        if settings.register_screens(monitors.iter().map(|m| m.stable_id.as_str())) {
+            // Registration must not persist a temporary --paused override.
+            if let Err(e) = config::load().and_then(|mut saved| {
+                saved.register_screens(monitors.iter().map(|m| m.stable_id.as_str()));
+                config::save(&saved)
+            }) {
+                config::log_error(&format!("保存新增屏幕失败：{e}"));
+            }
+            self.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settings = settings;
+        }
+    }
+
     fn refresh_monitors(&mut self, probe_ddc: bool) {
         let delay = match native::enumerate_monitors() {
             Ok(mut monitors) => {
+                self.register_screens(&monitors);
                 self.probes.refresh(&mut monitors, probe_ddc, |id| {
                     self.panels
                         .iter()
@@ -382,6 +383,16 @@ impl Runtime {
     fn publish(&self) {
         let mut snapshot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         snapshot.brightness_dimmed = self.panels.iter().any(|p| p.dimmed);
+        snapshot
+            .screen_status
+            .retain(|id, _| self.panels.iter().any(|p| p.active && p.id == *id));
+        for panel in self.panels.iter().filter(|p| p.active) {
+            if snapshot.screen_status.get(&panel.id) != Some(&panel.status) {
+                snapshot
+                    .screen_status
+                    .insert(panel.id.clone(), panel.status.clone());
+            }
+        }
         snapshot.overlay_opacity = self.panels.iter().map(|p| p.opacity).fold(0., f64::max);
         snapshot.recovery_requires_confirmation = self
             .panels
@@ -409,9 +420,7 @@ impl Runtime {
                 .filter(|p| p.active && p.monitor.is_some())
                 .count();
             let dimmed = self.panels.iter().filter(|p| p.active && p.dimmed).count();
-            if snapshot.settings.mode == Mode::Off {
-                mode_status(Mode::Off).to_owned()
-            } else if dimmed > 0 {
+            if dimmed > 0 {
                 format!("{online}/{count} 块屏幕在线 · {dimmed} 块已调暗")
             } else {
                 format!("{online}/{count} 块屏幕在线")
@@ -421,7 +430,7 @@ impl Runtime {
                 .iter()
                 .find(|p| p.active)
                 .map(|p| p.status.clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|| mode_status(Mode::Off).to_owned())
         };
         drop(snapshot);
         publish_status(
@@ -653,10 +662,9 @@ impl Controller {
             .spawn(move || brightness_worker(slot, requests, feedback_sender, worker_generation))
             .map_err(|e| format!("启动 DDC 线程失败：{e}"))?;
         let now = Instant::now();
+        let settings = settings.for_screen(&id);
         Ok(Self {
-            active: settings
-                .targets()
-                .any(|target| id.eq_ignore_ascii_case(target)),
+            active: settings.enabled,
             slot,
             id,
             monitor: None,
@@ -665,8 +673,8 @@ impl Controller {
             recovery_requires_confirmation: None,
             status: mode_status(settings.mode).to_owned(),
             error: false,
-            window_policy: native::WindowPolicy::new(settings),
-            settings: settings.clone(),
+            window_policy: native::WindowPolicy::new(&settings),
+            settings,
             overlay,
             generation: generation.clone(),
             worker,
@@ -1735,6 +1743,7 @@ mod tests {
             settings: AppSettings::default(),
             monitors: Vec::new(),
             status: "before".into(),
+            screen_status: Default::default(),
             brightness_dimmed: false,
             overlay_opacity: 0.0,
             recovery_requires_confirmation: None,
@@ -1908,7 +1917,10 @@ mod tests {
             Some(BrightnessIntent::Dimmed)
         );
         let movie = AppSettings {
-            mode: Mode::Movie,
+            screen: crate::config::ScreenSettings {
+                mode: Mode::Movie,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert_eq!(
@@ -1924,14 +1936,17 @@ mod tests {
     #[test]
     fn leave_blackout_stays_closed_during_external_movement_and_recovers_on_return() {
         let settings = AppSettings {
-            target_stable_id: PANEL_A.into(),
-            mode: Mode::Custom,
-            custom_profile: Profile {
-                blackout_on_leave: true,
-                idle_blackout_milliseconds: 1000,
-                blackout_style: crate::config::BlackoutStyle::Blinds,
-                slat_close_milliseconds: 2000,
-                ..Profile::daily()
+            screen: crate::config::ScreenSettings {
+                target_stable_id: PANEL_A.into(),
+                mode: Mode::Custom,
+                custom_profile: Profile {
+                    blackout_on_leave: true,
+                    idle_blackout_milliseconds: 1000,
+                    blackout_style: crate::config::BlackoutStyle::Blinds,
+                    slat_close_milliseconds: 2000,
+                    ..Profile::daily()
+                },
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1985,15 +2000,18 @@ mod tests {
     #[test]
     fn leave_delay_restarts_after_return_and_ignores_shorter_idle_timeout() {
         let settings = AppSettings {
-            target_stable_id: PANEL_A.into(),
-            mode: Mode::Custom,
-            hardware_dimming_enabled: false,
-            custom_profile: Profile {
-                blackout_on_leave: true,
-                blackout_leave_delay_milliseconds: 2300,
-                idle_blackout_milliseconds: 1000,
-                blackout_style: crate::config::BlackoutStyle::Instant,
-                ..Profile::daily()
+            screen: crate::config::ScreenSettings {
+                target_stable_id: PANEL_A.into(),
+                mode: Mode::Custom,
+                hardware_dimming_enabled: false,
+                custom_profile: Profile {
+                    blackout_on_leave: true,
+                    blackout_leave_delay_milliseconds: 2300,
+                    idle_blackout_milliseconds: 1000,
+                    blackout_style: crate::config::BlackoutStyle::Instant,
+                    ..Profile::daily()
+                },
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2035,7 +2053,10 @@ mod tests {
     #[test]
     fn unavailable_and_unchecked_panels_still_black_out_and_restore_safely() {
         let settings = AppSettings {
-            target_stable_id: PANEL_A.into(),
+            screen: crate::config::ScreenSettings {
+                target_stable_id: PANEL_A.into(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut panel = Controller::new(&settings, PANEL_A.into(), 0).unwrap();
@@ -2075,6 +2096,34 @@ mod tests {
     }
 
     #[test]
+    fn controllers_use_their_own_profile_even_when_another_screen_is_selected() {
+        let mut settings = AppSettings::default();
+        settings.target_stable_id = PANEL_A.into();
+        settings.mode = Mode::Movie;
+        let second = PANEL_A.replace("INSTANCE_A", "INSTANCE_B");
+        settings.select_screen(&second);
+        settings.enabled = true;
+        settings.hardware_dimming_enabled = false;
+        settings.mode = Mode::Custom;
+        settings.custom_profile.idle_blackout_milliseconds = 1000;
+        let a = Controller::new(&settings, PANEL_A.into(), 0).unwrap();
+        let b = Controller::new(&settings, second, 1).unwrap();
+        assert!(a.active && b.active);
+        assert!(a.settings.hardware_dimming_enabled && !b.settings.hardware_dimming_enabled);
+        let actions = |p: &Controller| {
+            cursor_actions(
+                &p.settings,
+                true,
+                0,
+                1000,
+                &p.settings.get_effective_profile(),
+            )
+        };
+        assert!(!actions(&a).blackout);
+        assert!(actions(&b).blackout);
+    }
+
+    #[test]
     fn four_panels_track_the_cursor_and_restore_independently() {
         let monitors: Vec<_> = (0..4)
             .map(|i| Monitor {
@@ -2092,7 +2141,10 @@ mod tests {
             })
             .collect();
         let mut settings = AppSettings {
-            mode: Mode::Movie,
+            screen: crate::config::ScreenSettings {
+                mode: Mode::Movie,
+                ..Default::default()
+            },
             ..Default::default()
         };
         settings.set_targets(
@@ -2175,8 +2227,11 @@ mod tests {
     fn disabling_hardware_only_suppresses_brightness_actions() {
         for mode in [Mode::Daily, Mode::Custom, Mode::Movie, Mode::Off] {
             let settings = AppSettings {
-                mode,
-                hardware_dimming_enabled: false,
+                screen: crate::config::ScreenSettings {
+                    mode,
+                    hardware_dimming_enabled: false,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let profile = settings.get_effective_profile();

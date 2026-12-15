@@ -62,7 +62,48 @@ fn applying_only_edited_fields_preserves_new_tray_state() {
 }
 
 #[gpui_kit::test]
-fn screen_controls_add_swap_and_remove_without_changing_mode(cx: &mut TestAppContext) {
+fn monitor_indicator_tracks_applied_mode_independently_of_ddc(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (tx, _rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(850.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, tx, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        let view = view.unwrap();
+        window.render_frame(cx);
+        let badge = window.find("screen-ddc").bounds();
+        let screen = window.find("monitor").bounds();
+        assert!(badge.right() < screen.left() && badge.top() < screen.bottom());
+        window.click("screen-enabled", cx);
+        assert_eq!(
+            window.find("monitor").value(),
+            Some("Dell S2417DG · 运行模式已生效 · DDC 可用")
+        );
+        let mut next = sample();
+        next.settings.enabled = false;
+        view.update(cx, |s, cx| s.refresh(next, false, true, window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("monitor").value(),
+            Some("Dell S2417DG · 运行模式未生效 · DDC 可用")
+        );
+        let mut next = sample();
+        next.monitors[0].ddc_brightness = Some(false);
+        view.update(cx, |s, cx| s.refresh(next, false, false, window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("monitor").value(),
+            Some("Dell S2417DG · 运行模式已生效 · DDC 不可用")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (sender, rx) = async_channel::unbounded();
     let mut view = None;
@@ -75,22 +116,20 @@ fn screen_controls_add_swap_and_remove_without_changing_mode(cx: &mut TestAppCon
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let screen = window.find("monitor").bounds();
-        let refresh = window.find("refresh-ddc").bounds();
         assert_eq!(screen.size.width, px(264.));
-        assert!(refresh.left() >= screen.right());
-        assert!(window.find("add-screen").bounds().left() >= refresh.right());
-        assert!(rx.is_empty());
+        assert!(window.find("refresh-ddc").bounds().left() >= screen.right());
+        assert!(window.find_all("add-screen").is_empty());
+        assert!(
+            window.find("screen-enabled").bounds().bottom() < window.find("mode").bounds().top()
+        );
+        assert!(window.find("open-config").visible());
         window.click("refresh-ddc", cx);
         assert!(matches!(rx.try_recv(), Ok(Event::ProbeDdc)));
         assert!(!view.read(cx).dirty());
-        for _ in 0..3 {
-            window.click("add-screen", cx);
-        }
-        assert_eq!(window.find("add-screen").disabled(), Some(true));
-        assert_eq!(
-            view.read(cx).draft().targets().collect::<Vec<_>>(),
-            ["sample", "sample-2", "sample-3", "sample-1"]
-        );
+        window.click("active", cx);
+        window.click("idle", cx);
+        window.press("ctrl-a", cx);
+        window.input("17", cx);
         window.click("monitor", cx);
         window.press("down", cx);
         window.press("enter", cx);
@@ -98,12 +137,22 @@ fn screen_controls_add_swap_and_remove_without_changing_mode(cx: &mut TestAppCon
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
-        assert_eq!(
-            view.read(cx).draft().targets().collect::<Vec<_>>(),
-            ["sample-1", "sample-2", "sample-3", "sample"]
-        );
-        window.click(("remove-screen", 1usize), cx);
-        assert_ne!(window.find("add-screen").disabled(), Some(true));
+        assert_eq!(view.read(cx).draft().target_stable_id, "sample-1");
+        assert_eq!(window.find("screen-enabled").checked(), Some(false));
+        assert_eq!(window.find("active").checked(), Some(false));
+        assert_eq!(window.find("idle").value(), Some("30"));
+        window.click("screen-enabled", cx);
+        window.click("hardware-dimming", cx);
+        window.click("monitor", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(window.find("idle").value(), Some("17"));
+        assert_eq!(window.find("active").checked(), Some(true));
+        assert_eq!(window.find("hardware-dimming").checked(), Some(true));
         window.click("apply", cx);
     })
     .unwrap();
@@ -111,11 +160,14 @@ fn screen_controls_add_swap_and_remove_without_changing_mode(cx: &mut TestAppCon
         panic!("expected screen edits")
     };
     let applied = edits.merge(sample().settings);
-    assert_eq!(applied.mode, Mode::Daily);
+    assert_eq!(applied.mode, Mode::Custom);
     assert_eq!(
         applied.targets().collect::<Vec<_>>(),
-        ["sample-1", "sample-3", "sample"]
+        ["sample", "sample-1"]
     );
+    let other = applied.find_screen("sample-1").unwrap();
+    assert!(!other.hardware_dimming_enabled && !other.show_active_window);
+    assert_eq!(other.mode, Mode::Daily);
 }
 
 #[gpui_kit::test]
@@ -220,8 +272,12 @@ fn settings_controls_and_failed_submission_keep_the_draft(cx: &mut TestAppContex
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let mode = window.find("mode").bounds();
-        assert!(mode.left() > px(260.));
-        assert!(mode.bottom() < px(305.));
+        let monitor = window.find("monitor").bounds();
+        assert_eq!(
+            (mode.left(), mode.right()),
+            (monitor.left(), monitor.right())
+        );
+        assert!(mode.right() <= window.find("add-preset").bounds().left());
         assert_eq!(window.find("apply").disabled(), Some(true));
         window.click("fade-enabled", cx);
         assert_eq!(window.find("fade-enabled").checked(), Some(false));
@@ -261,7 +317,7 @@ fn settings_controls_and_failed_submission_keep_the_draft(cx: &mut TestAppContex
         panic!("expected apply")
     };
     assert_eq!(edits.startup, None);
-    assert_eq!(edits.profile.unwrap().leave_delay_milliseconds, 1800);
+    assert_eq!(edits.screen.profile.unwrap().leave_delay_milliseconds, 1800);
     reply.try_send(Err("模拟保存失败".into())).unwrap();
     cx.run_until_parked();
     cx.update(|cx| {
@@ -427,7 +483,6 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("preview-blackout").bounds().right() <= px(420.));
-        window.click("add-screen", cx);
         window.click("active", cx);
         window.within("slat-tabs").click(1usize, cx);
         window.click("slat-brightness", cx);
@@ -440,7 +495,7 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
     let Event::PreviewBlackout(request) = rx.try_recv().unwrap() else {
         panic!("expected preview")
     };
-    assert_eq!(request.targets, ["sample", "sample-2"]);
+    assert_eq!(request.targets, ["sample"]);
     assert!(request.profile.slat_perspective);
     assert_eq!(request.profile.slat_brightness, 48);
     assert!(!request.errors.is_closed());
@@ -600,7 +655,7 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
-        let profile = view.read(cx).draft().custom_profile;
+        let profile = view.read(cx).draft().screen.custom_profile;
         assert_eq!(
             (profile.slat_close_milliseconds, profile.slat_brightness),
             (5700, 62)
@@ -702,12 +757,25 @@ fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &m
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("mode", cx);
-        window.click(("rename-preset", 1usize), cx);
+        assert!(
+            window.find("rename-preset").bounds().right() <= window.find("mode").bounds().left()
+        );
+        let monitor = window.find("monitor").bounds();
+        let mode = window.find("mode").bounds();
+        assert_eq!(
+            (mode.left(), mode.right()),
+            (monitor.left(), monitor.right())
+        );
+        window.click("rename-preset", cx);
+        let name = window.find("preset-name").bounds();
+        assert_eq!(
+            (name.left(), name.right()),
+            (monitor.left(), monitor.right())
+        );
         assert_eq!(view.read(cx).draft().selected_preset, Some(2));
-        assert_eq!(window.find("preset-name").value(), Some("自定义 1"));
+        assert_eq!(window.find("preset-name").value(), Some("自定义 2"));
         window.press("ctrl-a", cx);
-        window.input("自定义 2", cx);
+        window.input("自定义 1", cx);
         window.click("save-preset", cx);
         assert!(view.read(cx).error.is_some());
         window.click("preset-name", cx);
@@ -717,7 +785,7 @@ fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &m
     })
     .unwrap();
     cx.run_until_parked();
-    accept(&["Reading", "自定义 2"]);
+    accept(&["自定义 1", "Reading"]);
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -726,21 +794,29 @@ fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &m
             "popup still open after rename"
         );
         window.click("mode", cx);
+        let delete = window.find(("delete-preset", 1usize)).bounds();
+        let mode = window.find("mode").bounds();
+        assert!(
+            delete.right() > mode.right() - px(64.) && delete.right() <= mode.right(),
+            "delete={delete:?}, mode={mode:?}"
+        );
         window.click(("delete-preset", 1usize), cx);
         assert_eq!(view.read(cx).draft().selected_preset, Some(2));
     })
     .unwrap();
-    accept(&["自定义 2"]);
+    accept(&["Reading"]);
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(view.read(cx).draft().selected_preset, Some(2));
+        window.render_frame(cx);
+        assert!(window.find(("delete-preset", 2usize)).visible());
+        window.press("escape", cx);
         window.click("fade-enabled", cx);
         let draft = view.read(cx).draft();
         assert_eq!(draft.selected_preset, None);
         assert!(!draft.presets[0].profile.brightness_fade_enabled);
         window.render_frame(cx);
         window.click("mode", cx);
-        window.press("down", cx);
         window.press("down", cx);
         window.press("enter", cx);
     })
@@ -778,10 +854,11 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
                 "{id}"
             );
         }
-        assert_eq!(
-            window.find("mode").bounds().left(),
-            window.find("monitor").bounds().left()
-        );
+        let mode = window.find("mode").bounds();
+        let screen = window.find("monitor").bounds();
+        assert!(window.find("screen-ddc").bounds().right() < screen.left());
+        assert_eq!((mode.left(), mode.right()), (screen.left(), screen.right()));
+        assert!(window.find("add-preset").bounds().right() <= px(420.));
     })
     .unwrap();
 }

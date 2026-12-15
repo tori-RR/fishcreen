@@ -1,4 +1,6 @@
 mod fields;
+mod hover_label;
+use hover_label::HoverLabel;
 mod presets;
 use presets::{ModeChoice, PresetEdit};
 mod scroll;
@@ -40,10 +42,13 @@ fn options(cx: &App) -> WindowOptions {
     }
 }
 
-fn sample() -> Snapshot {
+pub(crate) fn sample() -> Snapshot {
     Snapshot {
         settings: AppSettings {
-            target_stable_id: "sample".into(),
+            screen: crate::config::ScreenSettings {
+                target_stable_id: "sample".into(),
+                ..Default::default()
+            },
             ..Default::default()
         },
         monitors: vec![Monitor {
@@ -75,6 +80,7 @@ fn sample() -> Snapshot {
         }))
         .collect(),
         status: "界面预览 · 修改不会写入设置".into(),
+        screen_status: Default::default(),
         brightness_dimmed: false,
         overlay_opacity: 0.,
         recovery_requires_confirmation: None,
@@ -180,7 +186,16 @@ pub async fn show(
 
 #[derive(Default, Clone, PartialEq)]
 pub struct Edits {
-    targets: Option<Vec<String>>,
+    selected: String,
+    screen: ScreenEdits,
+    others: std::collections::BTreeMap<String, ScreenEdits>,
+    theme: Option<ThemeMode>,
+    pub startup: Option<bool>,
+}
+
+#[derive(Default, Clone, PartialEq)]
+struct ScreenEdits {
+    enabled: Option<bool>,
     mode: Option<Mode>,
     selected_preset: Option<u64>,
     profile: Option<Profile>,
@@ -188,14 +203,12 @@ pub struct Edits {
     active: Option<bool>,
     show_whitelisted_apps: Option<bool>,
     app_whitelist: Option<Vec<String>>,
-    theme: Option<ThemeMode>,
-    pub startup: Option<bool>,
 }
 
-impl Edits {
-    pub fn merge(&self, mut base: AppSettings) -> AppSettings {
-        if let Some(targets) = &self.targets {
-            base.set_targets(targets);
+impl ScreenEdits {
+    fn apply(&self, base: &mut AppSettings) {
+        if let Some(enabled) = self.enabled {
+            base.enabled = enabled;
         }
         if let Some(mode) = self.mode {
             base.mode = mode;
@@ -216,6 +229,33 @@ impl Edits {
         if let Some(paths) = &self.app_whitelist {
             base.app_whitelist.clone_from(paths);
         }
+    }
+
+    fn reconcile(&mut self, presets: &[Preset], previous: &[Preset]) {
+        if let Some(id) = self.selected_preset {
+            if !presets.iter().any(|p| p.id == id) {
+                self.selected_preset = None;
+                if let Some(active) = previous
+                    .iter()
+                    .find(|p| p.id == id && p.mode == Mode::Custom)
+                {
+                    self.profile = Some(active.profile.clone());
+                }
+            }
+        }
+    }
+}
+
+impl Edits {
+    pub fn merge(&self, mut base: AppSettings) -> AppSettings {
+        for (id, edits) in &self.others {
+            base.select_screen(id);
+            edits.apply(&mut base);
+        }
+        if !self.selected.is_empty() {
+            base.select_screen(&self.selected);
+        }
+        self.screen.apply(&mut base);
         if let Some(theme) = self.theme {
             base.theme_mode = theme;
         }
@@ -232,6 +272,14 @@ impl<T: Clone + PartialEq> SelectItem for Choice<T> {
     }
     fn value(&self) -> &T {
         &self.0
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .flex()
+            .w(rems(46.))
+            .max_w_full()
+            .child(HoverLabel(self.1.clone()))
     }
 }
 type Picker<T> = Entity<SelectState<Vec<Choice<T>>>>;
@@ -270,6 +318,7 @@ fn picker<T: SelectItem + 'static>(
 struct ScreenChoice {
     id: String,
     label: SharedString,
+    active: bool,
     ddc: Option<bool>,
 }
 
@@ -282,7 +331,12 @@ impl SelectItem for ScreenChoice {
             Some(false) => "DDC 不可用",
             None => "DDC 未确认",
         };
-        format!("{} · {status}", self.label).into()
+        let mode = if self.active {
+            "运行模式已生效"
+        } else {
+            "运行模式未生效"
+        };
+        format!("{} · {mode} · {status}", self.label).into()
     }
 
     fn value(&self) -> &String {
@@ -298,7 +352,8 @@ impl SelectItem for ScreenChoice {
     }
 }
 
-fn targets(monitors: &[Monitor], target: &str) -> Vec<ScreenChoice> {
+fn targets(monitors: &[Monitor], settings: &AppSettings) -> Vec<ScreenChoice> {
+    let target = &settings.target_stable_id;
     let mut choices: Vec<_> = monitors
         .iter()
         .map(|m| {
@@ -312,6 +367,9 @@ fn targets(monitors: &[Monitor], target: &str) -> Vec<ScreenChoice> {
             ScreenChoice {
                 id: m.stable_id.clone(),
                 label: label.into(),
+                active: settings
+                    .find_screen(&m.stable_id)
+                    .is_some_and(|s| s.enabled && s.mode != Mode::Off),
                 ddc: m.ddc_brightness,
             }
         })
@@ -323,8 +381,9 @@ fn targets(monitors: &[Monitor], target: &str) -> Vec<ScreenChoice> {
         choice.id = target.to_owned();
     } else {
         choices.push(ScreenChoice {
-            id: target.into(),
+            id: target.clone(),
             label: "未连接或需重新绑定".into(),
+            active: false,
             ddc: None,
         });
     }
@@ -342,10 +401,9 @@ struct Settings {
     snapshot: Snapshot,
     startup: bool,
     edits: Edits,
-    screens: Vec<(Entity<SelectState<Vec<ScreenChoice>>>, Subscription)>,
+    monitor: Entity<SelectState<Vec<ScreenChoice>>>,
     advanced: bool,
     mode: Entity<SelectState<Vec<ModeChoice>>>,
-    mode_subscription: Subscription,
     preset_edit: Option<PresetEdit>,
     preset_name: Entity<InputState>,
     blackout_style: Picker<BlackoutStyle>,
@@ -381,7 +439,31 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut snapshot = snapshot;
+        if !snapshot.monitors.iter().any(|m| {
+            m.stable_id
+                .eq_ignore_ascii_case(&snapshot.settings.target_stable_id)
+        }) {
+            if let Some(m) = snapshot.monitors.iter().min_by_key(|m| {
+                (
+                    !snapshot
+                        .settings
+                        .find_screen(&m.stable_id)
+                        .is_some_and(|s| s.enabled),
+                    m.primary,
+                )
+            }) {
+                snapshot.settings.select_screen(&m.stable_id);
+            }
+        }
         let settings = &snapshot.settings;
+        let monitor = picker(
+            targets(&snapshot.monitors, settings),
+            &settings.target_stable_id,
+            window,
+            cx,
+        );
+        let selected = settings.target_stable_id.clone();
         theme::apply(settings.theme_mode, window, cx);
         let (mode, mode_subscription) = Self::mode_picker(settings, window, cx);
         let preset_name = cx.new(|cx| InputState::new(window, cx));
@@ -410,6 +492,12 @@ impl Settings {
             SelectState::new(ProcessChoices::new(vec![]), None, window, cx).searchable(true)
         });
         let mut subscriptions = vec![
+            mode_subscription,
+            cx.subscribe_in(&monitor, window, |this, _, event, window, cx| {
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    this.switch_screen(id, window, cx);
+                }
+            }),
             cx.subscribe_in(&processes, window, |this, picker, event, window, cx| {
                 if let SelectEvent::Confirm(Some(path)) = event {
                     picker.update(cx, |state, cx| state.set_selected_index(None, window, cx));
@@ -491,11 +579,13 @@ impl Settings {
         let mut this = Self {
             snapshot,
             startup,
-            edits: Edits::default(),
-            screens: Vec::new(),
+            edits: Edits {
+                selected,
+                ..Default::default()
+            },
+            monitor,
             advanced: false,
             mode,
-            mode_subscription,
             preset_edit: None,
             preset_name,
             blackout_style,
@@ -525,7 +615,8 @@ impl Settings {
     }
 
     fn set_whitelist(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
-        self.edits.app_whitelist = (paths != self.snapshot.settings.app_whitelist).then_some(paths);
+        self.edits.screen.app_whitelist =
+            (paths != self.snapshot.settings.app_whitelist).then_some(paths);
         self.changed(cx);
     }
 
@@ -546,7 +637,7 @@ impl Settings {
             return;
         }
         draft.app_whitelist.push(path);
-        self.set_whitelist(draft.app_whitelist, cx);
+        self.set_whitelist(draft.screen.app_whitelist, cx);
     }
 
     fn start_window_pick(
@@ -642,7 +733,11 @@ impl Settings {
         }
     }
     fn dirty(&self) -> bool {
-        self.edits != Edits::default() || self.numbers.iter().any(|n| n.pending)
+        self.edits.screen != ScreenEdits::default()
+            || !self.edits.others.is_empty()
+            || self.edits.theme.is_some()
+            || self.edits.startup.is_some()
+            || self.numbers.iter().any(|n| n.pending)
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.error = None;
@@ -651,17 +746,19 @@ impl Settings {
     }
     fn refresh(
         &mut self,
-        next: Snapshot,
+        mut next: Snapshot,
         startup: bool,
         reset: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        next.settings.select_screen(&self.edits.selected);
         let previous = self.draft();
         let same_inventory = self.snapshot.monitors == next.monitors;
         if !reset
             && same_inventory
             && self.snapshot.status == next.status
+            && self.snapshot.screen_status == next.screen_status
             && self.snapshot.recovery_requires_confirmation == next.recovery_requires_confirmation
             && self.snapshot.settings == next.settings
             && self.startup == startup
@@ -669,28 +766,33 @@ impl Settings {
             return;
         }
         let presets_changed = self.snapshot.settings.presets != next.settings.presets;
-        if presets_changed
-            && self
-                .edits
-                .selected_preset
-                .is_some_and(|id| !next.settings.presets.iter().any(|p| p.id == id))
-        {
-            self.edits.selected_preset = None;
-            if previous.mode == Mode::Custom {
-                self.edits.profile = Some(Self::profile(&previous));
+        let targets_changed =
+            !same_inventory || !self.snapshot.settings.targets().eq(next.settings.targets());
+        if presets_changed {
+            for edits in
+                std::iter::once(&mut self.edits.screen).chain(self.edits.others.values_mut())
+            {
+                edits.reconcile(&next.settings.presets, &self.snapshot.settings.presets);
             }
         }
         self.snapshot = next;
         self.startup = startup;
         if reset {
-            self.edits = Edits::default();
+            self.edits = Edits {
+                selected: self.snapshot.settings.target_stable_id.clone(),
+                ..Default::default()
+            };
             for n in &mut self.numbers {
                 n.pending = false;
             }
         }
         let draft = self.draft();
         if presets_changed {
-            (self.mode, self.mode_subscription) = Self::mode_picker(&draft, window, cx);
+            let items = ModeChoice::items(&draft, cx);
+            self.mode.update(cx, |state, cx| {
+                state.set_items(items, window, cx);
+                state.set_selected_value(&ModeChoice::selection(&draft), window, cx);
+            });
         }
         if previous.theme_mode != draft.theme_mode {
             theme::apply(draft.theme_mode, window, cx);
@@ -698,82 +800,47 @@ impl Settings {
                 state.set_selected_value(&draft.theme_mode, window, cx)
             });
         }
-        if !same_inventory || !previous.targets().eq(draft.targets()) {
+        if targets_changed {
             self.sync_targets(window, cx);
         }
         self.sync_controls(&draft, window, cx);
         cx.notify();
     }
     fn sync_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.draft();
-        self.screens.truncate(draft.targets().count());
-        for (index, target) in draft.targets().enumerate() {
-            let options = targets(&self.snapshot.monitors, target);
-            let value = target.to_owned();
-            if let Some((state, _)) = self.screens.get(index) {
-                state.update(cx, |state, cx| {
-                    state.set_items(options, window, cx);
-                    state.set_selected_value(&value, window, cx);
-                });
-                continue;
-            }
-            let state = picker(options, &value, window, cx);
-            let sub = cx.subscribe_in(&state, window, move |this, _, event, window, cx| {
-                if let SelectEvent::Confirm(Some(id)) = event {
-                    this.edit_targets(index, Some(id), window, cx);
-                }
-            });
-            self.screens.push((state, sub));
-        }
+        // Dots reflect applied settings, even while another screen has pending edits.
+        let settings = &self.snapshot.settings;
+        let items = targets(&self.snapshot.monitors, settings);
+        self.monitor.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            state.set_selected_value(&settings.target_stable_id, window, cx);
+        });
     }
 
-    fn next_screen(&self, draft: &AppSettings) -> Option<&Monitor> {
-        self.snapshot
-            .monitors
-            .iter()
-            .filter(|m| {
-                !draft
-                    .targets()
-                    .any(|id| m.stable_id.eq_ignore_ascii_case(id))
-            })
-            .min_by_key(|m| m.primary)
-    }
-
-    fn edit_targets(
-        &mut self,
-        index: usize,
-        value: Option<&String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let draft = self.draft();
-        let mut ids: Vec<_> = draft.targets().map(str::to_owned).collect();
-        if self.busy || index >= ids.len() {
+    fn switch_screen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edits.selected.eq_ignore_ascii_case(id) {
             return;
         }
-        if let Some(id) = value {
-            // Selecting an already assigned screen swaps the two rows.
-            if let Some(other) = ids.iter().position(|v| v.eq_ignore_ascii_case(id)) {
-                ids.swap(index, other);
-            } else {
-                ids[index].clone_from(id);
-            }
-        } else if index == 0 {
-            let Some(next) = self.next_screen(&draft) else {
-                return;
-            };
-            ids.push(next.stable_id.clone());
-        } else {
-            ids.remove(index);
+        if self.busy || self.preset_edit.is_some() || !self.validate_numbers(window, cx) {
+            self.sync_targets(window, cx);
+            return;
         }
-        self.edits.targets = (!self
-            .snapshot
-            .settings
-            .targets()
-            .eq(ids.iter().map(String::as_str)))
-        .then_some(ids);
+        self.blackout_preview = None;
+        self.window_pick = None;
+        let previous = std::mem::replace(&mut self.edits.selected, id.to_owned());
+        let edits = std::mem::take(&mut self.edits.screen);
+        if edits != ScreenEdits::default() {
+            self.edits.others.insert(previous, edits);
+        }
+        self.edits.screen = self.edits.others.remove(id).unwrap_or_default();
+        self.snapshot.settings.select_screen(id);
+        for n in &mut self.numbers {
+            n.pending = false;
+        }
         self.sync_targets(window, cx);
-        self.changed(cx);
+        self.sync(window, cx);
+        if self.draft().show_whitelisted_apps {
+            self.refresh_processes(window, cx);
+        }
     }
 
     fn toggle_advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -826,9 +893,9 @@ impl Settings {
         }
     }
     fn custom(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
-        self.edits.mode = Some(Mode::Custom);
-        self.edits.selected_preset = None;
-        self.edits.profile = Some(profile);
+        self.edits.screen.mode = Some(Mode::Custom);
+        self.edits.screen.selected_preset = None;
+        self.edits.screen.profile = Some(profile);
         self.sync(window, cx);
     }
     fn change_number(
@@ -891,7 +958,7 @@ impl Settings {
         let draft = self.draft();
         let (errors, result) = async_channel::bounded(1);
         let request = PreviewRequest {
-            targets: draft.targets().map(str::to_owned).collect(),
+            targets: vec![draft.target_stable_id.clone()],
             profile: Self::profile(&draft),
             policy: native::WindowPolicy::new(&draft),
             errors,
@@ -986,8 +1053,8 @@ impl Settings {
                         if library {
                             if let Some(PresetEdit::Create) = this.preset_edit.take() {
                                 if let Some(preset) = snapshot.settings.presets.last() {
-                                    this.edits.mode = Some(preset.mode);
-                                    this.edits.selected_preset = Some(preset.id);
+                                    this.edits.screen.mode = Some(preset.mode);
+                                    this.edits.screen.selected_preset = Some(preset.id);
                                 }
                             }
                         }
@@ -1005,7 +1072,7 @@ impl Settings {
         .detach();
     }
     fn confirm(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.draft().target_stable_id;
+        let target = self.draft().screen.target_stable_id;
         let Some(monitor) = self
             .snapshot
             .monitors

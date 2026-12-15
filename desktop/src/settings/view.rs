@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::{
-    base::InteractiveElementExt,
+    base::{InteractiveElementExt, TestSupportExt},
     component::{
         button::{Button, ButtonVariants},
         h_flex,
@@ -15,29 +15,23 @@ use gpui_kit::{
 
 impl RenderOnce for ScreenChoice {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let color = if self.ddc == Some(true) {
-            rgb(0xffffff)
-        } else {
-            rgb(0x555555)
-        };
         h_flex()
+            .w(rems(46.))
+            .max_w_full()
             .min_w_0()
             .gap_2()
             .child(
                 div()
-                    .flex()
+                    .size_1p5()
                     .flex_shrink_0()
-                    .rounded_sm()
-                    .when(!cx.theme().is_dark() && self.ddc == Some(true), |e| {
-                        e.bg(rgb(0x565656))
-                    })
-                    .child(
-                        Icon::new(gpui_kit::assets::IconName::Cpu)
-                            .small()
-                            .text_color(color),
-                    ),
+                    .rounded_full()
+                    .bg(if self.active {
+                        cx.theme().success
+                    } else {
+                        rgb(0x808080).into()
+                    }),
             )
-            .child(div().min_w_0().truncate().child(self.label))
+            .child(HoverLabel(self.label))
     }
 }
 
@@ -117,6 +111,14 @@ fn section(icon: IconName, title: &'static str, rows: Vec<Div>, cx: &App) -> Div
 
 impl Settings {
     fn header(&self, cx: &Context<Self>) -> Div {
+        let status = if !self.snapshot.settings.enabled {
+            "此屏幕已停用"
+        } else {
+            self.snapshot
+                .screen_status
+                .get(&self.snapshot.settings.target_stable_id)
+                .unwrap_or(&self.snapshot.status)
+        };
         h_flex()
             .flex_shrink_0()
             .gap_3()
@@ -151,7 +153,7 @@ impl Settings {
                                     .rounded_full()
                                     .bg(cx.theme().success),
                             )
-                            .child(hint(header_status(&self.snapshot.status).to_owned(), cx)),
+                            .child(hint(header_status(status).to_owned(), cx)),
                     ),
             )
             .child(
@@ -167,91 +169,77 @@ impl Settings {
     }
 
     fn screens(&self, draft: &AppSettings, compact: bool, cx: &Context<Self>) -> Div {
-        // 264 px for the selector (1.5 × 176) plus two 32 px actions and gaps.
-        let width = if compact { rems(14.25) } else { rems(21.5) };
-        let mut rows = Vec::new();
-        for (index, (id, (state, _))) in draft.targets().zip(&self.screens).enumerate() {
-            let monitor = self
-                .snapshot
-                .monitors
-                .iter()
-                .find(|m| m.stable_id.eq_ignore_ascii_case(id));
-            let detail = monitor.map_or_else(
-                || "未连接或需重新绑定".into(),
-                |m| {
-                    let b = &m.bounds;
-                    format!(
-                        "{} × {} · {}",
-                        b.right - b.left,
-                        b.bottom - b.top,
-                        if m.primary { "主屏" } else { "副屏" }
-                    )
-                },
-            );
-            let action = if index == 0 {
-                let full = self.next_screen(draft).is_none();
-                Button::new("add-screen")
-                    .icon(IconName::Plus)
-                    .accessibility_label("添加生效屏幕")
-                    .tooltip(if full {
-                        "已添加所有已连接屏幕"
-                    } else {
-                        "添加生效屏幕"
-                    })
-                    .disabled(self.busy || full)
-            } else {
-                Button::new(("remove-screen", index))
-                    .icon(IconName::Minus)
-                    .accessibility_label(format!("移除生效屏幕 {}", index + 1))
-                    .tooltip("移除此屏幕")
-                    .disabled(self.busy)
-            }
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.edit_targets(index, None, window, cx);
-            }));
-            let select = Select::new(state)
-                .id(if index == 0 {
-                    ElementId::from("monitor")
-                } else {
-                    ElementId::from(("monitor", index))
-                })
-                .accessibility_label(if index == 0 {
-                    "生效屏幕".to_owned()
-                } else {
-                    format!("生效屏幕 {}", index + 1)
-                })
-                .w_full()
-                .disabled(self.busy);
-            rows.push(row(
-                "生效屏幕",
-                Some(hint(detail, cx)),
+        let width = if compact { rems(14.25) } else { rems(19.) };
+        let monitor = self
+            .snapshot
+            .monitors
+            .iter()
+            .find(|m| m.stable_id.eq_ignore_ascii_case(&draft.target_stable_id));
+        let detail = monitor.map_or_else(
+            || "未连接".to_owned(),
+            |m| {
+                let b = &m.bounds;
+                format!(
+                    "{} × {} · {}",
+                    b.right - b.left,
+                    b.bottom - b.top,
+                    if m.primary { "主屏" } else { "副屏" }
+                )
+            },
+        );
+        let ddc = monitor.and_then(|m| m.ddc_brightness) == Some(true);
+        let badge = h_flex()
+            .id("screen-ddc")
+            .flex_shrink_0()
+            .gap_1()
+            .text_xs()
+            .text_color(if ddc { rgb(0xffffff) } else { rgb(0x555555) })
+            .when(!cx.theme().is_dark() && ddc, |e| {
+                e.bg(rgb(0x565656)).px_1().rounded_sm()
+            })
+            .child(Icon::new(gpui_kit::assets::IconName::Cpu).size(rems(0.875)))
+            .child("DDC")
+            .test_support();
+        let mut rows = vec![row(
+            "选择屏幕",
+            Some(
                 h_flex()
-                    .w(width)
-                    .flex_shrink_0()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(select))
-                    .when(index == 0, |e| {
-                        e.child(
-                            Button::new("refresh-ddc")
-                                .icon(IconName::RotateCw)
-                                .accessibility_label("刷新屏幕并检测 DDC")
-                                .tooltip("刷新屏幕并检测 DDC")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.changed(cx);
-                                    if this.sender.try_send(Event::ProbeDdc).is_ok() {
-                                        this.feedback = Some("已请求检测 DDC");
-                                    } else {
-                                        this.error = Some("调光核心未响应".into());
-                                    }
-                                })),
-                        )
-                    })
-                    .when(index != 0, |e| e.child(div().w_8().flex_shrink_0()))
-                    .child(action),
-                false,
-            ));
-        }
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .child(hint(detail, cx).flex_shrink_0())
+                    .child(badge),
+            ),
+            h_flex()
+                .w(width)
+                .flex_shrink_0()
+                .gap_2()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Select::new(&self.monitor)
+                            .id("monitor")
+                            .accessibility_label("选择屏幕")
+                            .w_full()
+                            .disabled(self.busy || self.preset_edit.is_some()),
+                    ),
+                )
+                .child(
+                    Button::new("refresh-ddc")
+                        .icon(IconName::RotateCw)
+                        .accessibility_label("刷新屏幕并检测 DDC")
+                        .tooltip("刷新屏幕并检测 DDC")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.changed(cx);
+                            if this.sender.try_send(Event::ProbeDdc).is_ok() {
+                                this.feedback = Some("已请求检测 DDC");
+                            } else {
+                                this.error = Some("调光核心未响应".into());
+                            }
+                        })),
+                ),
+            false,
+        )];
         if let Some(model) = &self.snapshot.recovery_requires_confirmation {
             rows.push(row(
                 "旧版亮度记录",
@@ -304,17 +292,54 @@ impl Settings {
                     this.edit_preset(PresetEdit::Create, window, cx)
                 }))
         };
-        rows.push(row(
-            "运行模式",
-            None,
-            h_flex()
-                .w(if compact { width } else { rems(16.) })
-                .flex_shrink_0()
-                .gap_2()
-                .child(div().flex_1().min_w_0().child(field))
-                .child(action.disabled(self.busy)),
-            false,
-        ));
+        rows.push(
+            v_flex()
+                .py_3()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(div().font_weight(FontWeight::MEDIUM).child("运行模式"))
+                        .child(
+                            Switch::new("screen-enabled")
+                                .accessibility_label("启用当前屏幕")
+                                .checked(draft.enabled)
+                                .disabled(self.busy)
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    this.edits.screen.enabled = (*checked
+                                        != this.snapshot.settings.enabled)
+                                        .then_some(*checked);
+                                    this.changed(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .when_some(draft.selected_preset.filter(|_| !naming), |e, id| {
+                            e.child(
+                                Button::new("rename-preset")
+                                    .icon(gpui_kit::assets::IconName::PencilLine)
+                                    .accessibility_label("重命名预设")
+                                    .tooltip("重命名预设")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit_preset(PresetEdit::Rename(id), window, cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w(width)
+                                .flex_shrink_0()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(field))
+                                .child(action.disabled(self.busy)),
+                        ),
+                ),
+        );
         section(IconName::PanelRight, "屏幕与模式", rows, cx)
     }
 
@@ -458,7 +483,7 @@ impl Settings {
                             .accessibility_label(format!("移除 {name}"))
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut paths = this.draft().app_whitelist;
+                                let mut paths = this.draft().screen.app_whitelist;
                                 paths.retain(|entry| entry != &remove_path);
                                 this.set_whitelist(paths, cx);
                             })),
@@ -544,7 +569,7 @@ impl Settings {
                                     .checked(draft.hardware_dimming_enabled)
                                     .disabled(self.busy)
                                     .on_change(cx.listener(|this, checked, window, cx| {
-                                        this.edits.hardware_dimming = (*checked
+                                        this.edits.screen.hardware_dimming = (*checked
                                             != this.snapshot.settings.hardware_dimming_enabled)
                                             .then_some(*checked);
                                         this.sync(window, cx);
@@ -668,7 +693,7 @@ impl Settings {
                                     .tooltip(if self.blackout_preview.is_some() {
                                         "停止预览 · Esc"
                                     } else {
-                                        "在生效屏幕上预览一次"
+                                        "在当前选择的屏幕上预览一次"
                                     })
                                     .disabled(self.busy || self.window_pick.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -713,7 +738,7 @@ impl Settings {
                         "显示活跃应用",
                         draft.show_active_window,
                         |this, v, _, cx| {
-                            this.edits.active =
+                            this.edits.screen.active =
                                 (v != this.snapshot.settings.show_active_window).then_some(v);
                             this.changed(cx);
                         },
@@ -724,7 +749,7 @@ impl Settings {
                             "显示指定应用",
                             draft.show_whitelisted_apps,
                             |this, enabled, window, cx| {
-                                this.edits.show_whitelisted_apps = (enabled
+                                this.edits.screen.show_whitelisted_apps = (enabled
                                     != this.snapshot.settings.show_whitelisted_apps)
                                     .then_some(enabled);
                                 if enabled {
@@ -753,6 +778,23 @@ impl Settings {
                                 .w_full()
                                 .disabled(self.busy),
                         ),
+                        false,
+                    ),
+                    row(
+                        "配置文件",
+                        None,
+                        Button::new("open-config")
+                            .secondary()
+                            .label("打开配置目录")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let dir = crate::config::data_dir();
+                                if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| {
+                                    std::process::Command::new("explorer.exe").arg(dir).spawn()
+                                }) {
+                                    this.error = Some(format!("打开配置目录失败：{e}"));
+                                    cx.notify();
+                                }
+                            })),
                         false,
                     ),
                     toggle(

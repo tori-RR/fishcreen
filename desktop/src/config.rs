@@ -153,30 +153,39 @@ pub struct Preset {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
-    pub target_stable_id: String,
-    pub additional_targets: Vec<String>,
-    pub mode: Mode,
+    #[serde(flatten)]
+    pub screen: ScreenSettings,
     pub presets: Vec<Preset>,
-    pub selected_preset: Option<u64>,
     pub theme_mode: ThemeMode,
+    #[serde(skip)]
+    pub other_screens: Vec<ScreenSettings>,
+    // Only read from version 1, before each target had its own settings.
+    #[serde(skip_serializing)]
+    pub additional_targets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScreenSettings {
+    pub target_stable_id: String,
+    pub enabled: bool,
+    pub mode: Mode,
+    pub selected_preset: Option<u64>,
     pub hardware_dimming_enabled: bool,
     pub show_active_window: bool,
     pub show_whitelisted_apps: bool,
-    // Only the local settings writer includes executable paths, never diagnostics.
     #[serde(skip_serializing)]
     pub app_whitelist: Vec<String>,
     pub custom_profile: Profile,
 }
 
-impl Default for AppSettings {
+impl Default for ScreenSettings {
     fn default() -> Self {
         Self {
             target_stable_id: "DELA0E7".into(),
-            additional_targets: Vec::new(),
+            enabled: true,
             mode: Mode::Daily,
-            presets: Vec::new(),
             selected_preset: None,
-            theme_mode: ThemeMode::Dark,
             hardware_dimming_enabled: true,
             show_active_window: false,
             show_whitelisted_apps: false,
@@ -186,38 +195,137 @@ impl Default for AppSettings {
     }
 }
 
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            screen: ScreenSettings::default(),
+            other_screens: Vec::new(),
+            additional_targets: Vec::new(),
+            presets: Vec::new(),
+            theme_mode: ThemeMode::Dark,
+        }
+    }
+}
+
+impl std::ops::Deref for AppSettings {
+    type Target = ScreenSettings;
+    fn deref(&self) -> &Self::Target {
+        &self.screen
+    }
+}
+
+impl std::ops::DerefMut for AppSettings {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.screen
+    }
+}
+
 impl AppSettings {
-    pub fn targets(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.target_stable_id.as_str())
-            .chain(self.additional_targets.iter().map(String::as_str))
+    pub fn screens(&self) -> impl Iterator<Item = &ScreenSettings> {
+        std::iter::once(&self.screen).chain(&self.other_screens)
     }
 
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
+        self.screens()
+            .filter(|s| s.enabled)
+            .map(|s| s.target_stable_id.as_str())
+    }
+
+    pub fn find_screen(&self, id: &str) -> Option<&ScreenSettings> {
+        self.screens()
+            .find(|s| s.target_stable_id.eq_ignore_ascii_case(id))
+    }
+
+    pub fn select_screen(&mut self, id: &str) {
+        if self.target_stable_id.eq_ignore_ascii_case(id) {
+            return;
+        }
+        if let Some(screen) = self
+            .other_screens
+            .iter_mut()
+            .find(|s| s.target_stable_id.eq_ignore_ascii_case(id))
+        {
+            std::mem::swap(&mut self.screen, screen);
+        } else {
+            let next = ScreenSettings {
+                target_stable_id: id.to_owned(),
+                enabled: false,
+                ..Default::default()
+            };
+            self.other_screens
+                .push(std::mem::replace(&mut self.screen, next));
+        }
+    }
+
+    pub fn register_screens<'a>(&mut self, ids: impl Iterator<Item = &'a str>) -> bool {
+        let count = self.other_screens.len();
+        for id in ids {
+            if self.find_screen(id).is_none() {
+                self.other_screens.push(ScreenSettings {
+                    target_stable_id: id.into(),
+                    enabled: false,
+                    ..Default::default()
+                });
+            }
+        }
+        count != self.other_screens.len()
+    }
+
+    pub fn for_screen(&self, id: &str) -> Self {
+        Self {
+            screen: self
+                .find_screen(id)
+                .cloned()
+                .unwrap_or_else(|| ScreenSettings {
+                    target_stable_id: id.into(),
+                    enabled: false,
+                    ..Default::default()
+                }),
+            presets: self.presets.clone(),
+            theme_mode: self.theme_mode,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
     pub fn set_targets(&mut self, targets: &[String]) {
         if let Some((first, rest)) = targets.split_first() {
             self.target_stable_id.clone_from(first);
             self.additional_targets = rest.to_vec();
+            self.normalize();
         }
     }
 
     pub fn normalize(&mut self) {
         self.target_stable_id = self.target_stable_id.trim().to_owned();
-        let mut ids = HashSet::from([self.target_stable_id.to_ascii_lowercase()]);
-        self.additional_targets.retain_mut(|id| {
-            *id = id.trim().to_owned();
-            !id.is_empty() && ids.insert(id.to_ascii_lowercase())
-        });
-        let mut seen = HashSet::new();
-        self.app_whitelist
-            .retain(|path| Path::new(path).is_absolute() && seen.insert(path.to_lowercase()));
-        self.custom_profile.normalize();
+        for id in std::mem::take(&mut self.additional_targets) {
+            let id = id.trim();
+            if !id.is_empty() && self.find_screen(id).is_none() {
+                self.other_screens.push(ScreenSettings {
+                    target_stable_id: id.into(),
+                    ..self.screen.clone()
+                });
+            }
+        }
         let mut ids = std::collections::HashSet::new();
         self.presets.retain_mut(|preset| {
             preset.profile.normalize();
             preset.name = preset.name.trim().to_owned();
             !preset.name.is_empty() && ids.insert(preset.id)
         });
-        if self.active_preset().is_none() {
-            self.selected_preset = None;
+        for screen in std::iter::once(&mut self.screen).chain(&mut self.other_screens) {
+            let mut seen = HashSet::new();
+            screen
+                .app_whitelist
+                .retain(|path| Path::new(path).is_absolute() && seen.insert(path.to_lowercase()));
+            screen.custom_profile.normalize();
+            if !self
+                .presets
+                .iter()
+                .any(|p| Some(p.id) == screen.selected_preset && p.mode == screen.mode)
+            {
+                screen.selected_preset = None;
+            }
         }
     }
 
@@ -229,13 +337,18 @@ impl AppSettings {
     }
 
     pub fn replace_presets(&mut self, presets: Vec<Preset>) {
-        if let Some(active) = self.active_preset() {
-            if !presets.iter().any(|p| p.id == active.id) {
-                // Removing a saved name must not change the running behavior.
-                if self.mode == Mode::Custom {
-                    self.custom_profile = active.profile.clone();
+        for screen in std::iter::once(&mut self.screen).chain(&mut self.other_screens) {
+            if let Some(active) = self
+                .presets
+                .iter()
+                .find(|p| Some(p.id) == screen.selected_preset)
+            {
+                if !presets.iter().any(|p| p.id == active.id) {
+                    if screen.mode == Mode::Custom {
+                        screen.custom_profile = active.profile.clone();
+                    }
+                    screen.selected_preset = None;
                 }
-                self.selected_preset = None;
             }
         }
         self.presets = presets;
@@ -268,7 +381,8 @@ fn local_data_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-const SETTINGS_VERSION: u32 = 1;
+mod storage;
+use storage::save_to;
 const SETTINGS_FILE: &str = "settings.json";
 
 pub fn load() -> Result<AppSettings, String> {
@@ -291,7 +405,7 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
 fn load_from(directory: &Path, legacy: &Path, initialize: bool) -> Result<AppSettings, String> {
     let path = directory.join(SETTINGS_FILE);
     if let Some(text) = read_optional(&path)? {
-        return parse_json(&text);
+        return storage::read(directory, &text, initialize);
     }
     let mut settings = AppSettings::default();
     for source in [directory, legacy] {
@@ -300,36 +414,7 @@ fn load_from(directory: &Path, legacy: &Path, initialize: bool) -> Result<AppSet
             break;
         }
     }
-    if initialize {
-        write_settings(&path, &settings)?;
-    }
-    Ok(settings)
-}
-
-fn parse_json(text: &str) -> Result<AppSettings, String> {
-    #[derive(Deserialize)]
-    struct Document {
-        version: u32,
-        #[serde(flatten)]
-        settings: AppSettings,
-    }
-
-    let mut doc: Document =
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| {
-            format!(
-                "settings.json 格式错误（第 {} 行，第 {} 列），已保留原文件",
-                e.line(),
-                e.column()
-            )
-        })?;
-    if doc.version != SETTINGS_VERSION {
-        return Err(format!(
-            "不支持 settings.json 版本 {}，已保留原文件",
-            doc.version
-        ));
-    }
-    doc.settings.normalize();
-    Ok(doc.settings)
+    storage::migrate(directory, settings, initialize, None)
 }
 
 fn parse_legacy_settings(text: &str) -> AppSettings {
@@ -485,46 +570,18 @@ pub fn save(settings: &AppSettings) -> Result<(), String> {
     save_to(&data_dir().join(SETTINGS_FILE), settings)
 }
 
-fn save_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
-    // A file edited or replaced while the app is running may no longer be readable by us.
-    if let Some(text) = read_optional(path)? {
-        parse_json(&text)?;
-    }
-    let mut settings = settings.clone();
-    settings.normalize();
-    write_settings(path, &settings)
-}
-
-fn write_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
-    atomic_write(path, settings_json(settings)?.as_bytes())
-}
-
-fn settings_json(settings: &AppSettings) -> Result<String, String> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct LocalDocument<'a> {
-        version: u32,
-        #[serde(flatten)]
-        settings: &'a AppSettings,
-        app_whitelist: &'a [String],
-    }
-
-    serde_json::to_string_pretty(&LocalDocument {
-        version: SETTINGS_VERSION,
-        settings,
-        app_whitelist: &settings.app_whitelist,
-    })
-    .map_err(|e| format!("序列化设置失败：{e}"))
-}
-
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败：{e}"))?;
     }
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    // Several files may share the same stem (e.g. app.log.1 and app.log.2).
+    // Use a distinct staging name for every write, including rapid consecutive saves.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    let mut file =
+        fs::File::create_new(&temporary).map_err(|e| format!("创建临时文件失败：{e}"))?;
     let result = (|| {
-        let mut file =
-            fs::File::create(&temporary).map_err(|e| format!("创建临时文件失败：{e}"))?;
         file.write_all(bytes)
             .map_err(|e| format!("写入临时文件失败：{e}"))?;
         file.sync_all().map_err(|e| format!("保存数据失败：{e}"))?;
@@ -550,13 +607,17 @@ fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
         .encode_wide()
         .chain(Some(0))
         .collect();
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 1 | 8) } == 0 {
-        Err(format!(
-            "替换数据文件失败：{}",
-            std::io::Error::last_os_error()
-        ))
-    } else {
-        Ok(())
+    // Windows may briefly keep a file busy during consecutive atomic replacements.
+    let mut delays = [2, 8, 20].into_iter();
+    loop {
+        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 1 | 8) } != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        match (error.raw_os_error(), delays.next()) {
+            (Some(5 | 32), Some(ms)) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            _ => return Err(format!("替换数据文件失败：{error}")),
+        }
     }
 }
 
@@ -588,7 +649,9 @@ mod tests {
     use super::*;
 
     fn json_round_trip(settings: &AppSettings) -> AppSettings {
-        parse_json(&settings_json(settings).unwrap()).unwrap()
+        let root = tempfile::tempdir().unwrap();
+        save_to(&root.path().join(SETTINGS_FILE), settings).unwrap();
+        load_from(root.path(), root.path(), true).unwrap()
     }
 
     #[test]
@@ -616,12 +679,15 @@ mod tests {
         let mut settings = load_from(dir, &legacy, true).unwrap();
         assert_eq!(settings, reported);
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
-        assert_eq!(value["version"], 1);
-        assert_eq!(value["additionalTargets"][0], "panel2");
-        assert_eq!(value["appWhitelist"][0], r"C:\工具\播放器.exe");
+        assert_eq!(value["version"], storage::SETTINGS_VERSION);
+        assert_eq!(value["screens"][1], "panel2");
+        let screen: serde_json::Value =
+            serde_json::from_slice(&fs::read(storage::screen_path(dir, "panel1")).unwrap())
+                .unwrap();
+        assert_eq!(screen["appWhitelist"][0], r"C:\工具\播放器.exe");
         assert_eq!(value["presets"][0]["name"], "夜间 = 1");
         assert_eq!(
-            value["customProfile"]["blackoutLeaveDelayMilliseconds"],
+            screen["customProfile"]["blackoutLeaveDelayMilliseconds"],
             2300
         );
         assert_eq!(settings.get_effective_profile().slat_count, 29);
@@ -630,6 +696,47 @@ mod tests {
         save_to(&json, &settings).unwrap();
         assert_eq!(load_from(dir, &legacy, true).unwrap(), settings);
         assert_eq!(fs::read_to_string(txt).unwrap(), original);
+    }
+
+    #[test]
+    fn v1_import_splits_screens_keeps_shared_library_and_never_rewrites_unrelated_screen() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let path = dir.join(SETTINGS_FILE);
+        let original = r#"{"version":1,"targetStableId":"A","additionalTargets":["B"],
+            "mode":"Custom","selectedPreset":3,"themeMode":"Light","hardwareDimmingEnabled":false,
+            "appWhitelist":["C:\\Player.exe"],"showWhitelistedApps":true,
+            "customProfile":{"blackoutLeaveDelayMilliseconds":900},
+            "presets":[{"id":3,"mode":"Custom","name":"共享","profile":{"slatCount":42}}]}"#;
+        fs::write(&path, original).unwrap();
+        let mut app = load_from(dir, dir, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.v1.json")).unwrap(),
+            original
+        );
+        assert_eq!(app.targets().collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+        assert_eq!(app.app_whitelist, [r"C:\Player.exe"]);
+        assert_eq!(app.for_screen("b").app_whitelist, app.app_whitelist);
+        assert_eq!(app.for_screen("B").get_effective_profile().slat_count, 42);
+        assert!(app.register_screens(["C", "D"].into_iter()));
+        assert!(!app.find_screen("C").unwrap().enabled);
+        let a = storage::screen_path(dir, "A");
+        let bytes = fs::read(&a).unwrap();
+        app.select_screen("B");
+        app.enabled = false;
+        app.app_whitelist.clear();
+        app.custom_profile.blackout_leave_delay_milliseconds = 2500;
+        save_to(&path, &app).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), bytes);
+        assert_eq!(app, load_from(dir, dir, true).unwrap());
+        app.replace_presets(vec![]);
+        assert_eq!(app.for_screen("A").get_effective_profile().slat_count, 42);
+        assert_eq!(app.get_effective_profile().slat_count, 42);
+        fs::write(&a, "{").unwrap();
+        assert!(load_from(dir, dir, true).is_err());
+        assert!(save_to(&path, &app).is_err());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "{");
     }
 
     #[test]
@@ -656,7 +763,7 @@ mod tests {
         for text in [
             "{",
             "{}",
-            r#"{"version":2}"#,
+            r#"{"version":3}"#,
             r#"{"version":1,"appWhitelist":false}"#,
         ] {
             fs::write(&path, text).unwrap();
@@ -669,8 +776,11 @@ mod tests {
     #[test]
     fn preset_round_trip_rename_and_delete_preserve_running_profile() {
         let mut settings = AppSettings {
-            mode: Mode::Custom,
-            selected_preset: Some(4),
+            screen: ScreenSettings {
+                mode: Mode::Custom,
+                selected_preset: Some(4),
+                ..Default::default()
+            },
             presets: vec![Preset {
                 id: 4,
                 name: "阅读 = 夜间".into(),
@@ -994,7 +1104,10 @@ mod tests {
     #[test]
     fn active_window_setting_is_global_and_does_not_change_presets() {
         let mut settings = AppSettings {
-            show_active_window: true,
+            screen: ScreenSettings {
+                show_active_window: true,
+                ..Default::default()
+            },
             ..AppSettings::default()
         };
         for (mode, expected) in [

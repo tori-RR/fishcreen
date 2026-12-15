@@ -318,7 +318,7 @@ impl BrightnessHandle {
         let monitor = matches
             .into_iter()
             .next()
-            .ok_or_else(|| "未找到所选显示器，请检查连接和生效屏幕设置".to_owned())?;
+            .ok_or_else(|| "未找到所选显示器，请检查连接和屏幕选择".to_owned())?;
 
         let mut count = 0;
         if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor.handle, &mut count) } == 0 {
@@ -1543,8 +1543,11 @@ mod tests {
         for show_active_window in [false, true] {
             for show_whitelisted_apps in [false, true] {
                 let mut settings = AppSettings {
-                    show_active_window,
-                    show_whitelisted_apps,
+                    screen: crate::config::ScreenSettings {
+                        show_active_window,
+                        show_whitelisted_apps,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
                 assert_eq!(WindowPolicy::new(&settings).tracking(), show_active_window);
@@ -1790,7 +1793,10 @@ mod tests {
                 0
             );
         }
-        assert!(topmost() && popup_above(), "failed to arrange test windows");
+        assert!(
+            wait_for(&|| topmost() && popup_above()),
+            "failed to arrange test windows"
+        );
         thread::sleep(Duration::from_millis(250));
         assert!(popup_above());
         assert_ne!(
@@ -1858,8 +1864,13 @@ mod tests {
         let first = HiddenWindow::new();
         let second = HiddenWindow::new();
         let policy = WindowPolicy::new(&crate::config::AppSettings {
-            show_whitelisted_apps: true,
-            app_whitelist: vec![apps::image_path(std::process::id(), &mut vec![0; 32768]).unwrap()],
+            screen: crate::config::ScreenSettings {
+                show_whitelisted_apps: true,
+                app_whitelist: vec![
+                    apps::image_path(std::process::id(), &mut vec![0; 32768]).unwrap()
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         });
         for (hwnd, x) in [(first.0, left), (second.0, left + 700)] {

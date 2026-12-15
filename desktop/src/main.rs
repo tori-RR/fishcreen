@@ -9,7 +9,7 @@ mod overlay_animation;
 mod settings;
 mod tray;
 
-use config::{AppSettings, Mode};
+use config::AppSettings;
 use engine::Engine;
 use gpui_kit::QuitMode;
 
@@ -74,7 +74,10 @@ fn main() {
         }
     };
     if args.iter().any(|v| v == "--paused") {
-        settings.mode = Mode::Off;
+        settings.enabled = false;
+        for screen in &mut settings.other_screens {
+            screen.enabled = false;
+        }
     }
     let engine = match Engine::new(settings) {
         Ok(engine) => engine,

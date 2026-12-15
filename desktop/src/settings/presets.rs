@@ -23,11 +23,14 @@ impl ModeChoice {
     }
 
     pub(super) fn items(settings: &AppSettings, cx: &Context<Settings>) -> Vec<Self> {
-        let builtins = MODES.into_iter().map(|(mode, _, name)| Self {
-            value: (mode, None),
-            title: name.into(),
-            owner: cx.weak_entity(),
-        });
+        let builtins = MODES
+            .into_iter()
+            .filter(|(mode, _, _)| *mode != Mode::Off)
+            .map(|(mode, _, name)| Self {
+                value: (mode, None),
+                title: name.into(),
+                owner: cx.weak_entity(),
+            });
         builtins
             .chain(settings.presets.iter().map(|p| Self {
                 value: (p.mode, Some(p.id)),
@@ -48,37 +51,29 @@ impl SelectItem for ModeChoice {
         &self.value
     }
 
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .w(rems(46.))
+                .max_w_full()
+                .child(HoverLabel(self.title.clone()))
+                .into_any_element(),
+        )
+    }
+
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let Some(id) = self.value.1 else {
             return div().child(self.title.clone()).into_any_element();
         };
-        let rename = self.owner.clone();
         let delete = self.owner.clone();
         h_flex()
-            .w_full()
+            // Select wraps the item in a content-sized, shrinking label.
+            // Request the full column, then constrain it to the popup row.
+            .w(rems(46.))
+            .max_w_full()
             .min_w_0()
             .gap_1()
-            .child(
-                Button::new(("rename-preset", id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::PencilLine)
-                    .accessibility_label(format!("重命名预设 {}", self.title))
-                    .tooltip("重命名预设")
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let _ = rename.update(cx, |this, cx| {
-                            this.edit_preset(PresetEdit::Rename(id), window, cx)
-                        });
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(self.title.clone()),
-            )
+            .child(HoverLabel(self.title.clone()))
             .child(
                 Button::new(("delete-preset", id as usize))
                     .ghost()
@@ -91,7 +86,9 @@ impl SelectItem for ModeChoice {
                         let _ = delete.update(cx, |this, cx| {
                             let mut presets = this.snapshot.settings.presets.clone();
                             presets.retain(|p| p.id != id);
-                            window.focus(&this.focus, cx);
+                            if this.busy {
+                                return;
+                            }
                             this.run(Operation::Presets(presets), false, window, cx);
                         });
                     }),
@@ -121,8 +118,8 @@ impl Settings {
         );
         let subscription = cx.subscribe_in(&mode, window, |this, _, event, window, cx| {
             if let SelectEvent::Confirm(Some((mode, preset))) = event {
-                this.edits.mode = Some(*mode);
-                this.edits.selected_preset = *preset;
+                this.edits.screen.mode = Some(*mode);
+                this.edits.screen.selected_preset = *preset;
                 for n in &mut this.numbers {
                     n.pending = false;
                 }
@@ -152,10 +149,6 @@ impl Settings {
             }
         };
         let placeholder = default_name(presets);
-        if matches!(edit, PresetEdit::Rename(_)) {
-            // The trigger is unmounted before Select's blur callback can close the popup.
-            (self.mode, self.mode_subscription) = Self::mode_picker(&self.draft(), window, cx);
-        }
         self.preset_edit = Some(edit);
         self.preset_name.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);

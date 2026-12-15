@@ -45,7 +45,7 @@ impl Preview {
             });
         }
         if screens.is_empty() {
-            return Err("没有已连接的生效屏幕，请检查屏幕选择".into());
+            return Err("所选屏幕未连接，请检查屏幕选择".into());
         }
         let mut animation = OverlayAnimator::default();
         let now = Instant::now();

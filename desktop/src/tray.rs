@@ -8,7 +8,7 @@ use async_channel::Sender;
 use gpui_kit::{App, AppContext as _};
 use std::sync::Arc;
 use tray_icon::{
-    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
     Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
 };
 
@@ -35,7 +35,7 @@ pub enum Operation {
     Presets(Vec<config::Preset>),
     Restore,
     Confirm { target: String, model: String },
-    Mode(Mode),
+    ScreenMode(String, Mode, Option<u64>),
     ToggleStartup,
 }
 
@@ -61,7 +61,18 @@ impl Operation {
                 engine.confirm_recovery_target(target)
             }
             Self::Restore => engine.force_restore(),
-            Self::Mode(mode) => engine.set_mode(mode),
+            Self::ScreenMode(id, mode, preset) => {
+                let mut snapshot = engine.snapshot();
+                if !snapshot
+                    .monitors
+                    .iter()
+                    .any(|m| m.stable_id.eq_ignore_ascii_case(&id))
+                {
+                    return Err("屏幕已断开".into());
+                }
+                set_screen_mode(&mut snapshot.settings, &id, mode, preset)?;
+                engine.apply_settings(snapshot.settings)
+            }
             Self::ToggleStartup => native::set_startup_enabled(!native::startup_enabled()?),
         }
     }
@@ -73,12 +84,138 @@ fn menu_event(id: &str) -> Event {
         "exit" => Event::Exit,
         "startup" => Event::Run(Operation::ToggleStartup, None),
         "restore" => Event::Run(Operation::Restore, None),
-        _ => MODES
+        _ => {
+            let Some((key, id)) = id.split_once(':') else {
+                return Event::Refresh;
+            };
+            let (mode, preset) =
+                if let Some((mode, _, _)) = MODES.iter().find(|(_, k, _)| *k == key) {
+                    (*mode, None)
+                } else if let Ok(preset) = key.parse::<u64>() {
+                    (Mode::Custom, Some(preset))
+                } else {
+                    return Event::Refresh;
+                };
+            Event::Run(Operation::ScreenMode(id.to_owned(), mode, preset), None)
+        }
+    }
+}
+
+fn set_screen_mode(
+    settings: &mut config::AppSettings,
+    id: &str,
+    mode: Mode,
+    preset: Option<u64>,
+) -> Result<(), String> {
+    let mode = if let Some(pid) = preset {
+        settings
+            .presets
             .iter()
-            .find(|(_, key, _)| *key == id)
-            .map_or(Event::Refresh, |(mode, _, _)| {
-                Event::Run(Operation::Mode(*mode), None)
-            }),
+            .find(|p| p.id == pid)
+            .ok_or("预设已删除")?
+            .mode
+    } else {
+        mode
+    };
+    let original = settings.target_stable_id.clone();
+    settings.select_screen(id);
+    settings.enabled = mode != Mode::Off;
+    if settings.enabled {
+        settings.mode = mode;
+        settings.selected_preset = preset;
+    }
+    settings.select_screen(&original);
+    Ok(())
+}
+
+#[derive(Default)]
+struct ScreenMenus {
+    displays: Vec<(String, String)>,
+    presets: Vec<(u64, String)>,
+    menus: Vec<Submenu>,
+    checks: Vec<(String, Mode, Option<u64>, CheckMenuItem)>,
+}
+
+impl ScreenMenus {
+    fn sync(&mut self, menu: &Menu, snapshot: &Snapshot) -> Result<(), Box<dyn std::error::Error>> {
+        let displays: Vec<_> = snapshot
+            .monitors
+            .iter()
+            .map(|m| {
+                let name = if snapshot
+                    .monitors
+                    .iter()
+                    .filter(|o| o.name == m.name)
+                    .count()
+                    > 1
+                {
+                    format!("{} · {}", m.name, m.gdi_name.trim_start_matches(r"\\.\"))
+                } else {
+                    m.name.clone()
+                };
+                (
+                    m.stable_id.clone(),
+                    if m.primary {
+                        format!("{name}（主屏）")
+                    } else {
+                        name
+                    },
+                )
+            })
+            .collect();
+        let presets: Vec<_> = snapshot
+            .settings
+            .presets
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        if self.displays != displays || self.presets != presets {
+            for sub in self.menus.drain(..) {
+                menu.remove(&sub)?;
+            }
+            self.checks.clear();
+            for (i, (id, name)) in displays.iter().enumerate() {
+                let sub = Submenu::new(name.replace('&', "&&"), true);
+                let mut add = |key: &str,
+                               label: &str,
+                               mode,
+                               preset|
+                 -> Result<(), Box<dyn std::error::Error>> {
+                    let check = CheckMenuItem::with_id(
+                        format!("{key}:{id}"),
+                        label.replace('&', "&&"),
+                        true,
+                        false,
+                        None,
+                    );
+                    sub.append(&check)?;
+                    self.checks.push((id.clone(), mode, preset, check));
+                    Ok(())
+                };
+                for (mode, key, label) in MODES {
+                    if mode == Mode::Off {
+                        for (pid, name) in &presets {
+                            add(&pid.to_string(), name, Mode::Custom, Some(*pid))?;
+                        }
+                        sub.append(&PredefinedMenuItem::separator())?;
+                    }
+                    add(key, label, mode, None)?;
+                }
+                menu.insert(&sub, 2 + i)?;
+                self.menus.push(sub);
+            }
+            self.displays = displays;
+            self.presets = presets;
+        }
+        for (id, mode, preset, item) in &self.checks {
+            let screen = snapshot.settings.find_screen(id).filter(|s| s.enabled);
+            item.set_checked(match screen {
+                None => *mode == Mode::Off,
+                Some(s) if preset.is_some() => s.selected_preset == *preset,
+                Some(s) => s.mode == *mode && s.selected_preset.is_none(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -98,18 +235,16 @@ pub fn start(
     let menu = Menu::new();
     menu.append(&MenuItem::with_id("settings", "设置…", true, None))?;
     menu.append(&PredefinedMenuItem::separator())?;
-    let modes =
-        MODES.map(|(mode, id, label)| (mode, CheckMenuItem::with_id(id, label, true, false, None)));
-    for (_, item) in &modes {
-        menu.append(item)?;
-    }
+    let mut screens = ScreenMenus::default();
+    screens.sync(&menu, &engine.snapshot())?;
+    menu.append(&PredefinedMenuItem::separator())?;
     let startup = CheckMenuItem::with_id("startup", "开机自动启动", true, false, None);
     let status = MenuItem::new("正在启动…", false, None);
     menu.append_items(&[
         &startup,
         &status,
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("restore", "立即恢复副屏", true, None),
+        &MenuItem::with_id("restore", "立即恢复全部屏幕", true, None),
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("exit", "退出", true, None),
     ])?;
@@ -119,7 +254,7 @@ pub fn start(
             None,
         )?)
         .with_tooltip("fishcreen")
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)
         .build()?;
     let clicks = tx.clone();
@@ -208,8 +343,8 @@ pub fn start(
                     Err(e) => config::log_error(&format!("更新托盘图标失败：{e}")),
                 }
             }
-            for (mode, item) in &modes {
-                item.set_checked(*mode == snapshot.settings.mode);
+            if let Err(e) = screens.sync(&menu, &snapshot) {
+                config::log_error(&format!("更新屏幕菜单失败：{e}"));
             }
             status.set_text(&snapshot.status);
             startup.set_checked(native::startup_enabled().unwrap_or(false));
@@ -217,4 +352,64 @@ pub fn start(
     })
     .detach();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tray_submenus_share_presets_and_only_toggle_the_chosen_screen() {
+        let mut snapshot = crate::settings::sample();
+        snapshot.settings.presets.push(config::Preset {
+            id: 7,
+            name: "电影 & 阅读".into(),
+            mode: Mode::Custom,
+            profile: config::Profile {
+                slat_count: 33,
+                ..Default::default()
+            },
+        });
+        let root = Menu::new();
+        root.append(&MenuItem::new("Settings", true, None)).unwrap();
+        root.append(&PredefinedMenuItem::separator()).unwrap();
+        let mut menus = ScreenMenus::default();
+        menus.sync(&root, &snapshot).unwrap();
+        assert_eq!(menus.menus.len(), 4);
+        assert_eq!(
+            menus
+                .checks
+                .iter()
+                .filter(|(_, _, id, _)| *id == Some(7))
+                .count(),
+            4
+        );
+        let first = snapshot.settings.screen.clone();
+        for key in ["7", "off"] {
+            let Event::Run(Operation::ScreenMode(id, mode, preset), _) =
+                menu_event(&format!("{key}:sample-1"))
+            else {
+                panic!()
+            };
+            set_screen_mode(&mut snapshot.settings, &id, mode, preset).unwrap();
+            menus.sync(&root, &snapshot).unwrap();
+            let screen = snapshot.settings.for_screen(&id);
+            assert_eq!(screen.enabled, key == "7");
+            assert_eq!(screen.get_effective_profile().slat_count, 33);
+            assert_eq!(first, snapshot.settings.screen);
+            assert_eq!(
+                menus
+                    .checks
+                    .iter()
+                    .filter(|(_, _, _, item)| item.is_checked())
+                    .count(),
+                4
+            );
+        }
+        snapshot.settings.replace_presets(vec![]);
+        snapshot.monitors.pop();
+        menus.sync(&root, &snapshot).unwrap();
+        assert_eq!(menus.menus.len(), 3);
+        assert_eq!(root.items().len(), 5);
+        assert_eq!(menus.checks.len(), 12);
+    }
 }
