@@ -17,8 +17,29 @@
 //! the client area; `SetWindowPlacement` still adds the frame afterwards, on
 //! the same display.
 //!
-//! Upstream now creates windows at their final rect itself (#350), so only
-//! the regression tests below remain.
+//! Upstream now creates windows at their final rect itself (#350).
+
+use crate::WindowsWindowInner;
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsWindowVisible, SHOW_WINDOW_CMD, SW_SHOW, ShowWindow,
+};
+
+/// fishcreen: STARTUPINFO can override the first ShowWindow with SW_HIDE.
+/// Retry once on the UI thread, preserving the requested activation and size.
+/// An explicit activation can also reach a window hidden after its first show.
+pub(crate) fn finish_show(window: &WindowsWindowInner, initial: Option<SHOW_WINDOW_CMD>) {
+    if window.destroyed.get() {
+        return;
+    }
+    if !unsafe { IsWindowVisible(window.hwnd) }.as_bool() {
+        unsafe {
+            let _ = ShowWindow(window.hwnd, initial.unwrap_or(SW_SHOW));
+        }
+    } else if initial.is_none() {
+        return;
+    }
+    window.state.fast_frame_request.start();
+}
 
 #[cfg(test)]
 mod tests {

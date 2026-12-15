@@ -25,8 +25,15 @@ cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
 
 检查鼠标卡顿时，分开验证 UIA 调用、鼠标输入和画面更新。打开预览，点击「亮度渐变」，确认「日常模式」切到「自定义」且渐变参数禁用。最小化还原后再次点击，确认参数可用。静置几秒再操作，检查是否需要调整窗口大小才刷新。取图可能影响重绘，可在截图前独立观察不受悬停影响的区域。
 
-## Windows 帧唤醒补丁
+## Windows 窗口显示与帧唤醒补丁
 
-`desktop/vendor/gpui-fast-windows` 来自 crates.io 的 0.1.23 发布包，省略包内 Cargo.lock，保留原许可。发布包 SHA-256 为 `990758fb623aff96f8d097d103cd41e6ad1c6538ae9399c8d3346b0b99a703ab`。本地修改在首次显示后和最小化恢复绘制回调后各调用一次 `FrameRequest::start`，防止窗口不可见时留下的 pending 请求阻止再次唤醒。升级时核对上游是否已处理这两条路径，移除 Cargo 的路径补丁后重复上述验收。
+`desktop/vendor/gpui-fast-windows` 来自 crates.io 的 0.1.23 发布包，省略包内 Cargo.lock，保留原许可。发布包 SHA-256 为 `990758fb623aff96f8d097d103cd41e6ad1c6538ae9399c8d3346b0b99a703ab`。
+
+以 `-WindowStyle Hidden` 启动时，Windows 可能用 `STARTUPINFO` 的 `SW_HIDE` 覆盖首次 `ShowWindow`。本地补丁在首次显示后检查 `IsWindowVisible`，仍隐藏时按原显示命令重试一次。再次激活已有窗口时，最小化窗口沿用 `SW_RESTORE`，隐藏窗口用 `SW_SHOW` 显示。首次显示、重新显示隐藏窗口和最小化恢复绘制回调后都会调用 `FrameRequest::start`，防止不可见时留下的 pending 请求阻止再次唤醒。
+
+- 在 Windows 交互桌面运行 `.\scripts\test-hidden-start.ps1 -Executable .\bin\fishcreen.exe`。脚本以 Hidden 启动独立预览，要求 10 秒内出现可响应的可见窗口，结束时关闭该预览。
+- 验收托盘时使用独立测试环境，确保没有同名互斥锁的常驻实例。以 Hidden 启动且不传 `--settings`，确认只出现托盘图标。右键选择「设置」，确认窗口可见。分别在隐藏、最小化和关闭窗口后左键单击托盘，确认前两次恢复同一窗口，关闭后可重新创建窗口。
+
+升级时核对上游是否已处理这些路径，移除 Cargo 的路径补丁后重复上述验收。
 
 自动测试使用合成数据、临时目录和无头窗口。实际 DDC、亮度恢复、热插拔、睡眠唤醒、混合 DPI 与系统启动仍需在对应硬件和桌面环境验收。

@@ -1,5 +1,5 @@
 // Modified by Longbridge for gpui-fast.
-// Modified by fishcreen to restart frame scheduling after ShowWindow.
+// Modified by fishcreen to recover hidden windows and restart frame scheduling.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
@@ -404,7 +404,7 @@ impl WindowsWindowInner {
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
-        crate::fast::frame_schedule::FrameRequest::start(&self.state.fast_frame_request);
+        crate::fast::initial_placement::finish_show(self, Some(show));
     }
 
     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {
@@ -902,6 +902,8 @@ impl PlatformWindow for WindowsWindow {
                     // If the window is minimized, restore it.
                     if IsIconic(hwnd).as_bool() {
                         ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
+                    } else {
+                        crate::fast::initial_placement::finish_show(&this, None);
                     }
 
                     // Windows may deny activation. A launcher forwarding an open
