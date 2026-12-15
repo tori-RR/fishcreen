@@ -15,13 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source = include_str!("../../assets/fishcreen.svg");
     let tree = usvg::Tree::from_str(source, &usvg::Options::default())?;
     render_icon(&tree, &out, "fishcreen", true)?;
-    // Lift the unlit panel and rim against dark surfaces, keeping the blue display.
+    // Only lift the bezels. The unlit display stays graphite in both themes.
     let dark = source
-        .replace("#4b5358", "#e3ebef")
-        .replace("#2d3338", "#b4c0c7")
-        .replace("#1c2226", "#8998a2")
-        .replace("#141a1e", "#bac6cc")
-        .replace("#242c31", "#96a6ae")
+        .replace("#141a1e", "#849098")
+        .replace("#242c31", "#505b63")
         .replace("#141a1f", "#9ed4ea")
         .replace("#263239", "#6ba6bf");
     let tree = usvg::Tree::from_str(&dark, &usvg::Options::default())?;

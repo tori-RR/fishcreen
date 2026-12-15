@@ -10,7 +10,7 @@ The transparent 512 × 512 canvas contains rounded rectangles, paths, clipping p
 - `readme-header.svg`: self-contained README lockup, using the same display geometry with reduced canvas padding and a larger wordmark. It does not change the application icon. The wordmark is neutral gray for readability on both light and dark backgrounds.
 - `fishcreen.png`: 512 × 512 RGBA export from the SVG.
 - `fishcreen.ico` contains the original 16, 24, 32, 48, 64 and 256 px images. Resource 1 supplies the executable icon and the light-theme window and tray icons.
-- `fishcreen-dark.ico` is resource 2 for the dark-theme window and tray. The Rust generator uses the same SVG geometry with a brighter gray secondary screen and rim. The blue display retains the original gradient.
+- `fishcreen-dark.ico` is resource 2 for the dark-theme window and tray. Only the bezels change for contrast. Both themes keep the original graphite secondary screen and blue primary screen.
 - `fishcreen-source.png`: original generated raster reference, retained unchanged.
 - `fishcreen-legacy.ico`: earlier icon retained unchanged.
 

@@ -1387,6 +1387,34 @@ mod tests {
     }
 
     #[test]
+    fn both_icon_themes_keep_the_secondary_display_unlit() {
+        let decode = |bytes: &[u8]| ico::IconDir::read(std::io::Cursor::new(bytes)).unwrap();
+        let light = decode(include_bytes!("../../assets/fishcreen.ico"));
+        let dark = decode(include_bytes!("../../assets/fishcreen-dark.ico"));
+        for side in [16, 24, 32, 48, 64, 256] {
+            let sample = |icon: &ico::IconDir| {
+                let image = icon
+                    .entries()
+                    .iter()
+                    .find(|e| e.width() == side && e.height() == side)
+                    .unwrap()
+                    .decode()
+                    .unwrap();
+                // Center of the portrait screen in the 512 px SVG.
+                let offset = ((side * 237 / 512) * side + side * 92 / 512) as usize * 4;
+                let rgba: [u8; 4] = image.rgba_data()[offset..offset + 4].try_into().unwrap();
+                rgba
+            };
+            let pixel = sample(&dark);
+            assert_eq!(pixel, sample(&light), "secondary screen at {side}px");
+            assert!(
+                pixel[..3].iter().all(|&v| v < 100) && pixel[3] == 255,
+                "{side}px {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
     fn themed_icon_resources_are_distinct_and_reusable() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, WM_GETICON};
         let window = HiddenWindow::new();
