@@ -1,7 +1,6 @@
 # Build output
 /desktop/target/
 bin/
-obj/
 
 # Visual Studio / editor state
 .vs/
@@ -20,15 +19,9 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
-# Previous build and design tooling
-src-tauri/target/
-src-tauri/gen/
-node_modules/
-dist/
+# Local design previews
 .impeccable/review/
 .impeccable/mocks/
-.playwright-cli/
-output/playwright/
 
 # Local project documentation
 /README_LOG.MD
