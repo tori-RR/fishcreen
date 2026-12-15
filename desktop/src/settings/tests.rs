@@ -471,6 +471,17 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
             view.read(cx).draft().custom_profile.blackout_style,
             BlackoutStyle::PerspectiveBlinds
         );
+        window.click("blackout-style", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            view.read(cx).draft().custom_profile.blackout_style,
+            BlackoutStyle::VintageBlinds
+        );
         assert_eq!(window.find("slat-count").value(), Some("47"));
         window.click("apply", cx);
     })
@@ -484,7 +495,7 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     assert!(!applied.settings.hardware_dimming_enabled);
     assert_eq!(
         applied.settings.get_effective_profile().blackout_style,
-        BlackoutStyle::PerspectiveBlinds
+        BlackoutStyle::VintageBlinds
     );
     reply.try_send(Ok((applied, false))).unwrap();
     cx.run_until_parked();

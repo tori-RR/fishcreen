@@ -384,6 +384,7 @@ impl Settings {
                 Choice(BlackoutStyle::Fade, "渐变黑屏（默认）".into()),
                 Choice(BlackoutStyle::Blinds, "百叶窗-1".into()),
                 Choice(BlackoutStyle::PerspectiveBlinds, "百叶窗-2".into()),
+                Choice(BlackoutStyle::VintageBlinds, "百叶窗-3".into()),
                 Choice(BlackoutStyle::Instant, "直接黑屏".into()),
             ],
             &profile.blackout_style,

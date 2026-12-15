@@ -1,3 +1,5 @@
+pub(crate) mod vintage;
+
 use crate::config::{BlackoutStyle, MAX_SLATS, MIN_SLATS};
 use std::time::{Duration, Instant};
 
@@ -7,7 +9,9 @@ impl BlackoutStyle {
     pub fn close_duration(self) -> Duration {
         match self {
             Self::Fade => Duration::from_secs(5),
-            Self::Blinds | Self::PerspectiveBlinds => Duration::from_millis(1400),
+            Self::Blinds | Self::PerspectiveBlinds | Self::VintageBlinds => {
+                Duration::from_millis(1400)
+            }
             Self::Instant => Duration::ZERO,
         }
     }
@@ -29,7 +33,7 @@ impl OverlayFrame {
                 blinds: Some(BlindFrame {
                     progress,
                     count: slat_count.clamp(MIN_SLATS, MAX_SLATS),
-                    perspective: style == BlackoutStyle::PerspectiveBlinds,
+                    style,
                 }),
             }
         } else {
@@ -45,7 +49,7 @@ impl OverlayFrame {
 pub struct BlindFrame {
     progress: u8,
     count: u32,
-    perspective: bool,
+    style: BlackoutStyle,
 }
 
 pub struct Slat {
@@ -55,13 +59,21 @@ pub struct Slat {
 }
 
 impl BlindFrame {
+    pub fn vintage(self) -> bool {
+        self.style == BlackoutStyle::VintageBlinds
+    }
+
+    pub fn progress(self) -> f64 {
+        f64::from(self.progress) / 255.0
+    }
+
     /// Stagger the top edges through the first 46% of the timeline. Adjacent
     /// slats overlap in time, so the gaps widen toward the bottom. Sampling the
     /// same shape backwards also handles a wake halfway through closing.
     pub fn slats(self, width: i32, height: i32) -> impl Iterator<Item = Slat> {
         const STAGGER: f64 = 0.46;
         let count = height.clamp(1, self.count as i32);
-        let progress = f64::from(self.progress) / 255.0;
+        let progress = self.progress();
         let edge = move |i: i32| (i64::from(height) * i64::from(i) / i64::from(count)) as i32;
         (0..count).filter_map(move |i| {
             let delay = STAGGER * f64::from(i) / f64::from((count - 1).max(1));
@@ -69,19 +81,22 @@ impl BlindFrame {
             let fraction = t * t * (3.0 - 2.0 * t);
             let top = edge(i);
             let pitch = edge(i + 1) - top;
-            let thickness = (f64::from(pitch) * fraction).round() as i32;
-            // A slat pivots around its top edge. Its visible height is pitch *
-            // sin(angle), so its remaining depth is pitch * cos(angle). Project
+            // The vintage blades are longer than their spacing. Their lower lips
+            // pass in front of the next blade during the last part of its turn.
+            let length = f64::from(pitch) * if self.vintage() { 1.18 } else { 1.0 };
+            let thickness = (length * fraction).round() as i32;
+            // A slat pivots around its top edge. Its visible height is length *
+            // sin(angle), so its remaining depth is length * cos(angle). Project
             // that depth leftwards at the free corner, using the unrounded height.
-            let right_inset = if self.perspective {
-                let depth = f64::from(pitch) * (1.0 - fraction * fraction).sqrt();
+            let right_inset = if self.style != BlackoutStyle::Blinds {
+                let depth = length * (1.0 - fraction * fraction).sqrt();
                 (0.82 * depth).round().min(f64::from(width - 1)) as i32
             } else {
                 0
             };
             (thickness > 0).then_some(Slat {
                 top,
-                bottom: top + thickness,
+                bottom: top.saturating_add(thickness),
                 right_inset,
             })
         })
@@ -197,7 +212,7 @@ mod tests {
         BlindFrame {
             progress,
             count: 16,
-            perspective: false,
+            style: BlackoutStyle::Blinds,
         }
         .slats(1440, height)
         .map(|s| (s.top, s.bottom))
@@ -303,7 +318,7 @@ mod tests {
                 blinds: Some(BlindFrame {
                     progress: 128,
                     count: 16,
-                    perspective: false
+                    style: BlackoutStyle::Blinds
                 })
             }
         );

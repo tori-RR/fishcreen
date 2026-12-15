@@ -76,6 +76,7 @@ const COVERAGE_POLL_MILLISECONDS: u32 = 100;
 pub mod appearance;
 pub mod apps;
 pub mod picker;
+mod slat_paint;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -438,6 +439,11 @@ unsafe extern "system" fn overlay_proc(
             let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
             unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize) };
             1
+        }
+        slat_paint::WM_ERASEBKGND if slat_paint::active() => 1,
+        slat_paint::WM_PAINT if slat_paint::active() => {
+            slat_paint::paint(window);
+            0
         }
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -850,6 +856,7 @@ impl OverlayCoverage {
         self.clear_render_cache();
         self.bounds = None;
         self.blinds = None;
+        slat_paint::clear();
         self.policy = WindowPolicy::default();
         self.layers.clear();
         self.region_current = false;
@@ -940,6 +947,7 @@ fn cover_window(
         unsafe { ShowWindow(window, SW_HIDE) };
         coverage.region_current = false;
     }
+    let repaint = slat_paint::prepare(frame.blinds, width, height);
     coverage.bounds = Some(bounds.clone());
     if coverage.blinds != frame.blinds {
         coverage.blinds = frame.blinds;
@@ -994,6 +1002,9 @@ fn cover_window(
             return Err(error);
         }
         coverage.positioned_bounds = Some(bounds);
+    }
+    if repaint {
+        slat_paint::redraw(window);
     }
     Ok(())
 }
@@ -1571,7 +1582,7 @@ mod tests {
             opening(&stripe(50, 400)),
             opening(&stripe(450, 500)),
         ];
-        for style in [Fade, Instant, Blinds, PerspectiveBlinds] {
+        for style in [Fade, Instant, Blinds, PerspectiveBlinds, VintageBlinds] {
             let region = overlay_region(
                 &stripe(0, 640),
                 OverlayFrame::new(style, 190, 16).blinds,
@@ -1637,13 +1648,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn idle_overlay_recovers_from_demotion_and_late_topmost_windows() {
-        use std::time::Instant;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumThreadWindows, GetSystemMetrics, GetWindow, GWL_EXSTYLE, GW_HWNDPREV,
-            HWND_NOTOPMOST, SM_XVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
-        };
+    fn test_overlay_window(overlay: &Overlay) -> HWND {
+        use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
         // Only touch the window owned by this test's overlay thread, even
         // when the installed application is running on the same desktop.
         unsafe extern "system" fn find(window: HWND, data: LPARAM) -> i32 {
@@ -1655,6 +1661,65 @@ mod tests {
             }
             1
         }
+        let mut window: HWND = null_mut();
+        unsafe {
+            EnumThreadWindows(
+                overlay.thread_id,
+                Some(find),
+                (&mut window as *mut HWND) as LPARAM,
+            )
+        };
+        assert!(!window.is_null());
+        window
+    }
+
+    #[test]
+    fn vintage_overlay_paints_a_dark_lip_and_returns_to_black_offscreen() {
+        use crate::config::BlackoutStyle::VintageBlinds;
+        use windows_sys::Win32::{
+            Graphics::Gdi::{GetDC, GetPixel, ReleaseDC},
+            UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN},
+        };
+        let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } - 3500;
+        let bounds = Rect {
+            left,
+            top: 0,
+            right: left + 640,
+            bottom: 1000,
+        };
+        let overlay = Overlay::new().unwrap();
+        let window = test_overlay_window(&overlay);
+        let paint = |progress| {
+            overlay
+                .cover(
+                    bounds.clone(),
+                    OverlayFrame::new(VintageBlinds, progress, 10),
+                    WindowPolicy::default(),
+                )
+                .unwrap();
+            unsafe {
+                let dc = GetDC(window);
+                let colors = [10, 114, 117, 118, 130].map(|y| GetPixel(dc, 200, y));
+                ReleaseDC(window, dc);
+                colors
+            }
+        };
+        let colors = paint(155);
+        assert!(!colors.contains(&u32::MAX), "{colors:?}");
+        let [top, lip, line, shadow, below] = colors.map(|c| c & 255);
+        assert!(top > lip && lip > line && shadow < below, "{colors:?}");
+        assert_eq!(paint(255), [0; 5]);
+        assert_eq!(paint(155), colors);
+        overlay.hide().unwrap();
+    }
+
+    #[test]
+    fn idle_overlay_recovers_from_demotion_and_late_topmost_windows() {
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, GetWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
+            SM_XVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+        };
         let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } - 3500;
         let bounds = Rect {
             left,
@@ -1670,15 +1735,7 @@ mod tests {
                 WindowPolicy::default(),
             )
             .unwrap();
-        let mut window: HWND = null_mut();
-        unsafe {
-            EnumThreadWindows(
-                overlay.thread_id,
-                Some(find),
-                (&mut window as *mut HWND) as LPARAM,
-            )
-        };
-        assert!(!window.is_null());
+        let window = test_overlay_window(&overlay);
         let topmost =
             || unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 };
         let wait_for = |ready: &dyn Fn() -> bool| {
@@ -1966,10 +2023,10 @@ mod tests {
     }
 
     #[test]
-    fn both_blind_regions_follow_the_selected_count_on_uneven_heights() {
-        use crate::config::BlackoutStyle::{Blinds, PerspectiveBlinds};
+    fn blind_regions_follow_the_selected_count_on_uneven_heights() {
+        use crate::config::BlackoutStyle::{Blinds, PerspectiveBlinds, VintageBlinds};
         let height = 1441;
-        for style in [Blinds, PerspectiveBlinds] {
+        for style in [Blinds, PerspectiveBlinds, VintageBlinds] {
             for count in 10..=50 {
                 let frame = OverlayFrame::new(style, 165, count).blinds.unwrap();
                 let region = OwnedRegion::blinds(960, height, frame).unwrap();

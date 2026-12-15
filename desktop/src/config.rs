@@ -29,6 +29,7 @@ pub enum BlackoutStyle {
     Fade,
     Blinds,
     PerspectiveBlinds,
+    VintageBlinds,
     Instant,
 }
 
@@ -37,7 +38,10 @@ pub const MAX_SLATS: u32 = 50;
 
 impl BlackoutStyle {
     pub fn has_slats(self) -> bool {
-        matches!(self, Self::Blinds | Self::PerspectiveBlinds)
+        matches!(
+            self,
+            Self::Blinds | Self::PerspectiveBlinds | Self::VintageBlinds
+        )
     }
 }
 
@@ -344,6 +348,7 @@ fn parse_settings(text: &str) -> AppSettings {
     {
         Some("blinds") => BlackoutStyle::Blinds,
         Some("perspectiveblinds") => BlackoutStyle::PerspectiveBlinds,
+        Some("vintageblinds") => BlackoutStyle::VintageBlinds,
         Some("instant") => BlackoutStyle::Instant,
         Some("fade") => BlackoutStyle::Fade,
         _ => {
@@ -560,6 +565,7 @@ mod tests {
                 Blinds,
             ),
             ("CustomBlackoutStyle=PerspectiveBlinds", PerspectiveBlinds),
+            ("CustomBlackoutStyle=VintageBlinds", VintageBlinds),
         ] {
             let settings = parse_settings(text);
             assert_eq!(settings.custom_profile.blackout_style, style);
