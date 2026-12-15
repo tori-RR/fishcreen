@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Executable = (Join-Path $PSScriptRoot '..\desktop\target\release\fishcreen.exe')
+    [string]$Executable = (Join-Path $PSScriptRoot '..\.build\target\release\fishcreen.exe')
 )
 
 $ErrorActionPreference = 'Stop'

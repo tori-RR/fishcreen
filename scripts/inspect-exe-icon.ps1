@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$Executable = (Join-Path $PSScriptRoot '..\bin\fishcreen.exe'),
-    [string]$Output = (Join-Path $PSScriptRoot '..\bin\icon-audit\embedded-icon.png')
+    [string]$Executable = (Join-Path $PSScriptRoot '..\.build\fishcreen.exe'),
+    [string]$Output = (Join-Path $PSScriptRoot '..\.build\icon-audit\embedded-icon.png')
 )
 
 $ErrorActionPreference = 'Stop'

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'bin'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '.build'),
     [switch]$NoDeploy,
     [switch]$Launch,
     [switch]$Preview
@@ -12,7 +12,9 @@ Push-Location -LiteralPath $projectRoot
 try {
     & cargo build --locked --release --manifest-path desktop/Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw 'Rust release build failed.' }
-    $artifact = Join-Path $projectRoot 'desktop\target\release\fishcreen.exe'
+    $metadata = & cargo metadata --manifest-path desktop/Cargo.toml --locked --no-deps --format-version 1
+    if ($LASTEXITCODE -ne 0) { throw 'Could not locate Cargo output.' }
+    $artifact = Join-Path ($metadata | ConvertFrom-Json).target_directory 'release\fishcreen.exe'
     if (-not (Test-Path -LiteralPath $artifact)) { throw "Missing artifact: $artifact" }
     $destination = $artifact
     # A preview must never replace the installed program by default.

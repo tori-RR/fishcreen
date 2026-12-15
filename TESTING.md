@@ -8,8 +8,10 @@ Windows x64 使用 Rust stable MSVC、Visual Studio C++ Build Tools、Windows SD
 cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
 ```
 
-- `check.ps1` 运行 rustfmt、核心测试和 GPUI 界面测试。省略 `-NoBuild` 会将 Release 放在新建的独立验证目录。
-- 在配置好 MSVC 的 PowerShell 中运行 `build.ps1`，默认输出到项目内的 `bin\fishcreen.exe`。用 `-OutputDirectory` 指定安装目录。已有文件会保留带时间戳的备份，若目标正在运行会停止部署。用 `-NoDeploy` 跳过部署，`-Launch` 打开实际设置。
+默认构建目录为仓库根目录的 `.build\`，整个目录由 Git 忽略。从仓库根目录或 `desktop\` 运行 Cargo 时，[项目配置](.cargo/config.toml)将编译缓存和原始产物放在 `.build\target\`。显式设置 `CARGO_TARGET_DIR` 可以覆盖此路径。
+
+- `check.ps1` 运行 rustfmt、核心测试和 GPUI 界面测试。省略 `-NoBuild` 会将 Release 放在 `.build\validation\<时间戳>\` 下。
+- 在配置好 MSVC 的 PowerShell 中运行 `build.ps1`，默认输出到 `.build\fishcreen.exe`。用 `-OutputDirectory` 指定安装目录。已有文件会保留带时间戳的备份，若目标正在运行会停止部署。用 `-NoDeploy` 跳过部署，`-Launch` 打开实际设置。
 - `build.ps1 -Preview` 直接从构建目录打开独立预览。仅在显式指定 `-OutputDirectory` 时才会先部署到指定目录。
 - `--preview` 使用内存中的示例数据，可和日常版同时打开。不会启动托盘、读写开机项、加载亮度恢复记录或调用 DDC。关闭预览后修改丢弃。
 - `--settings` 打开实际设置，`--paused` 暂停自动调光。后者仍使用正式配置和恢复流程。日常实例运行期间，单击托盘打开设置。
@@ -33,7 +35,7 @@ cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
 
 以 `-WindowStyle Hidden` 启动时，Windows 可能用 `STARTUPINFO` 的 `SW_HIDE` 覆盖首次 `ShowWindow`。本地补丁在首次显示后检查 `IsWindowVisible`，仍隐藏时按原显示命令重试一次。再次激活已有窗口时，最小化窗口沿用 `SW_RESTORE`，隐藏窗口用 `SW_SHOW` 显示。首次显示、重新显示隐藏窗口和最小化恢复绘制回调后都会调用 `FrameRequest::start`，防止不可见时留下的 pending 请求阻止再次唤醒。
 
-- 在 Windows 交互桌面运行 `.\scripts\test-hidden-start.ps1 -Executable .\bin\fishcreen.exe`。脚本以 Hidden 启动独立预览，要求 10 秒内出现可响应的可见窗口，结束时关闭该预览。
+- 在 Windows 交互桌面运行 `.\scripts\test-hidden-start.ps1`，默认测试 `.build\target\release\fishcreen.exe`。用 `-Executable` 指定其他构建。脚本以 Hidden 启动独立预览，要求 10 秒内出现可响应的可见窗口，结束时关闭该预览。
 - 验收托盘时使用独立测试环境，确保没有同名互斥锁的常驻实例。以 Hidden 启动且不传 `--settings`，确认只出现托盘图标。右键选择「设置」，确认窗口可见。分别在隐藏、最小化和关闭窗口后左键单击托盘，确认前两次恢复同一窗口，关闭后可重新创建窗口。
 
 升级时核对上游是否已处理这些路径，移除 Cargo 的路径补丁后重复上述验收。

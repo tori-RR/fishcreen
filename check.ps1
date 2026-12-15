@@ -13,7 +13,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
     if (-not $NoBuild) {
         if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-            $OutputDirectory = Join-Path $projectRoot ('bin\fishcreen-validation-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+            $OutputDirectory = Join-Path $projectRoot ('.build\validation\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
         }
         if (Test-Path -LiteralPath $OutputDirectory) { throw 'Validation output must be a new directory; refusing to overwrite it.' }
         & (Join-Path $projectRoot 'build.ps1') -OutputDirectory $OutputDirectory
