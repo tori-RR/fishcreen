@@ -242,6 +242,7 @@ impl Drop for Engine {
 
 struct Controller {
     settings: AppSettings,
+    window_policy: native::WindowPolicy,
     overlay: Overlay,
     shared: Arc<Mutex<Snapshot>>,
     generation: Arc<AtomicU64>,
@@ -294,6 +295,7 @@ impl Controller {
         let system_events = overlay.take_system_events();
         let now = Instant::now();
         let mut this = Self {
+            window_policy: native::WindowPolicy::new(&settings),
             settings,
             overlay,
             shared,
@@ -392,6 +394,7 @@ impl Controller {
                             this.transition(BrightnessIntent::Restored, true, true);
                             this.hide_overlay();
                             this.reset_activity();
+                            this.window_policy = native::WindowPolicy::new(&settings);
                             this.settings = settings.clone();
                             this.shared
                                 .lock()
@@ -709,7 +712,7 @@ impl Controller {
         match self.overlay.cover(
             target.bounds.clone(),
             OverlayFrame::new(self.settings.get_effective_profile().blackout_style, alpha),
-            self.settings.show_active_window,
+            self.window_policy.clone(),
         ) {
             Ok(()) => {
                 self.opacity = opacity;

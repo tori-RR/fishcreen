@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -100,6 +100,10 @@ pub struct AppSettings {
     pub mode: Mode,
     pub theme_mode: ThemeMode,
     pub show_active_window: bool,
+    pub show_whitelisted_apps: bool,
+    // Keep local executable paths in settings.txt, out of exported diagnostics.
+    #[serde(skip_serializing)]
+    pub app_whitelist: Vec<String>,
     pub custom_profile: Profile,
 }
 
@@ -110,6 +114,8 @@ impl Default for AppSettings {
             mode: Mode::Daily,
             theme_mode: ThemeMode::Dark,
             show_active_window: false,
+            show_whitelisted_apps: false,
+            app_whitelist: Vec::new(),
             custom_profile: Profile::daily(),
         }
     }
@@ -118,6 +124,9 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn normalize(&mut self) {
         self.target_stable_id = self.target_stable_id.trim().to_owned();
+        let mut seen = HashSet::new();
+        self.app_whitelist
+            .retain(|path| Path::new(path).is_absolute() && seen.insert(path.to_lowercase()));
         self.custom_profile.normalize();
     }
 
@@ -190,6 +199,12 @@ fn parse_settings(text: &str) -> AppSettings {
     if let Some(value) = get(&["ShowActiveWindow"]).and_then(parse_bool) {
         settings.show_active_window = value;
     }
+    settings.show_whitelisted_apps = get(&["ShowWhitelistedApps"])
+        .and_then(parse_bool)
+        .unwrap_or(false);
+    settings.app_whitelist = get(&["AppWhitelist"])
+        .and_then(|value| serde_json::from_str(value).ok())
+        .unwrap_or_default();
     let p = &mut settings.custom_profile;
     macro_rules! number {
         ($field:ident, $($key:literal),+) => {
@@ -294,6 +309,7 @@ fn settings_text(settings: &AppSettings) -> String {
         concat!(
             "TargetStableId={}\r\nMode={:?}\r\nThemeMode={:?}\r\n",
             "ShowActiveWindow={}\r\n",
+            "ShowWhitelistedApps={}\r\nAppWhitelist={}\r\n",
             "CustomLeaveDelayMilliseconds={}\r\nCustomIdleBlackoutMilliseconds={}\r\n",
             "CustomBlackoutRecoveryMilliseconds={}\r\nCustomBrightnessRecoveryMilliseconds={}\r\n",
             "CustomBrightnessRecoveryFrames={}\r\nCustomBrightnessFadeDurationMilliseconds={}\r\n",
@@ -305,6 +321,8 @@ fn settings_text(settings: &AppSettings) -> String {
         settings.mode,
         settings.theme_mode,
         settings.show_active_window,
+        settings.show_whitelisted_apps,
+        serde_json::to_string(&settings.app_whitelist).expect("string list is JSON serializable"),
         p.leave_delay_milliseconds,
         p.idle_blackout_milliseconds,
         p.blackout_recovery_milliseconds,
@@ -551,6 +569,35 @@ mod tests {
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(json["showActiveWindow"], true);
         assert!(json["customProfile"].get("showActiveWindow").is_none());
+    }
+
+    #[test]
+    fn whitelist_is_global_and_survives_disabling_and_legacy_settings() {
+        let mut settings = parse_settings("ShowActiveWindow=true\nAppWhitelist=bad");
+        assert!(settings.show_active_window);
+        assert!(!settings.show_whitelisted_apps);
+        assert!(settings.app_whitelist.is_empty());
+        settings.app_whitelist = [
+            r"C:\工具,=1\播放器.exe",
+            r"c:\工具,=1\播放器.EXE",
+            "player.exe",
+            r"D:\播放器.exe",
+        ]
+        .map(String::from)
+        .to_vec();
+        settings.normalize();
+        assert_eq!(
+            settings.app_whitelist,
+            [r"C:\工具,=1\播放器.exe", r"D:\播放器.exe"]
+        );
+        for enabled in [true, false] {
+            settings.show_whitelisted_apps = enabled;
+            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+            assert!(serde_json::to_value(&settings)
+                .unwrap()
+                .get("appWhitelist")
+                .is_none());
+        }
     }
 
     #[test]

@@ -6,12 +6,12 @@
 use crate::overlay_animation::{BlindFrame, OverlayFrame};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     mem::size_of,
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -29,7 +29,8 @@ use windows_sys::Win32::{
         Gdi::{
             CombineRgn, CreatePolyPolygonRgn, CreateRectRgn, DeleteObject, EnumDisplayDevicesW,
             EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, SetWindowRgn, BLACK_BRUSH,
-            DISPLAY_DEVICEW, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW, RGN_DIFF, WINDING,
+            DISPLAY_DEVICEW, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW, RGN_DIFF, RGN_OR,
+            WINDING,
         },
     },
     System::{
@@ -47,19 +48,19 @@ use windows_sys::Win32::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         },
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-            GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetMessageW,
-            GetShellWindow, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-            PostQuitMessage, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes,
-            SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
-            DBT_DEVNODES_CHANGED, EDD_GET_DEVICE_INTERFACE_NAME, GA_ROOT, GWLP_USERDATA,
-            HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG,
-            PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SWP_NOACTIVATE,
-            SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE,
-            WM_DISPLAYCHANGE, WM_ENDSESSION, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST,
-            WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
-            WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+            GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
+            GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
+            IsWindow, IsWindowVisible, KillTimer, PostQuitMessage, PostThreadMessageW,
+            RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, TranslateMessage, CREATESTRUCTW, DBT_DEVNODES_CHANGED,
+            EDD_GET_DEVICE_INTERFACE_NAME, GA_ROOT, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST,
+            LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
+            WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_ENDSESSION,
+            WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+            WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
@@ -71,6 +72,7 @@ const FOREGROUND_TIMER: usize = 1;
 const FOREGROUND_POLL_MILLISECONDS: u32 = 33;
 
 pub mod appearance;
+pub mod apps;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -384,7 +386,7 @@ enum OverlayCommand {
     Cover(
         Rect,
         OverlayFrame,
-        bool,
+        WindowPolicy,
         mpsc::SyncSender<Result<(), String>>,
     ),
     Hide(mpsc::SyncSender<Result<(), String>>),
@@ -585,25 +587,109 @@ fn shell_window_class(name: &str) -> bool {
     )
 }
 
-fn foreground_cutout(overlay: HWND, bounds: &Rect) -> Option<Rect> {
-    let foreground = unsafe { GetForegroundWindow() };
-    if foreground.is_null() || foreground == overlay {
-        return None;
+#[derive(Clone, Default, PartialEq)]
+pub struct WindowPolicy {
+    active: bool,
+    paths: Arc<HashSet<String>>,
+}
+
+impl WindowPolicy {
+    pub fn new(settings: &crate::config::AppSettings) -> Self {
+        let mut policy = Self {
+            active: settings.show_active_window,
+            ..Default::default()
+        };
+        if settings.show_whitelisted_apps {
+            policy.paths = Arc::new(
+                settings
+                    .app_whitelist
+                    .iter()
+                    .map(|p| p.to_lowercase())
+                    .collect(),
+            );
+        }
+        policy
     }
-    let window = unsafe { GetAncestor(foreground, GA_ROOT) };
-    if window.is_null()
-        || window == overlay
-        || window == unsafe { GetDesktopWindow() }
-        || window == unsafe { GetShellWindow() }
-        || unsafe { IsWindow(window) } == 0
-        || unsafe { IsWindowVisible(window) } == 0
-        || unsafe { IsIconic(window) } != 0
-    {
-        return None;
+
+    fn tracking(&self) -> bool {
+        self.active || !self.paths.is_empty()
     }
+
+    fn layers(&self, overlay: HWND, bounds: &Rect) -> Vec<WindowLayer> {
+        let foreground = if self.active {
+            unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) }
+        } else {
+            null_mut()
+        };
+        if self.paths.is_empty() {
+            if foreground.is_null() {
+                return Vec::new();
+            }
+            return visible_frame(foreground, overlay, bounds)
+                .filter(|_| {
+                    application_window(foreground) && unsafe { GetForegroundWindow() } == foreground
+                })
+                .map(|rect| WindowLayer { rect, reveal: true })
+                .into_iter()
+                .collect();
+        }
+
+        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+            // EnumWindows calls synchronously, from front to back.
+            unsafe { &mut *(data as *mut Vec<HWND>) }.push(hwnd);
+            1
+        }
+        let mut windows: Vec<HWND> = Vec::new();
+        if unsafe { EnumWindows(Some(collect), (&mut windows as *mut Vec<HWND>) as LPARAM) } == 0 {
+            return Vec::new();
+        }
+        let mut matches = HashMap::new();
+        let mut buffer = vec![0; 32768];
+        let mut layers = Vec::new();
+        for window in windows {
+            let Some(rect) = visible_frame(window, overlay, bounds) else {
+                continue;
+            };
+            let reveal = application_window(window)
+                && (window == foreground || {
+                    let mut pid = 0;
+                    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+                    pid != 0
+                        && *matches.entry(pid).or_insert_with(|| {
+                            apps::image_path(pid, &mut buffer)
+                                .is_some_and(|path| self.paths.contains(&path.to_lowercase()))
+                        })
+                });
+            layers.push(WindowLayer { rect, reveal });
+        }
+        // Windows below the last opening can't affect the result.
+        while layers.last().is_some_and(|layer| !layer.reveal) {
+            layers.pop();
+        }
+        layers
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct WindowLayer {
+    rect: Rect,
+    reveal: bool,
+}
+
+fn application_window(window: HWND) -> bool {
     let mut class_name = [0u16; 256];
     let length = unsafe { GetClassNameW(window, class_name.as_mut_ptr(), class_name.len() as i32) };
-    if length <= 0 || shell_window_class(&from_wide(&class_name)) {
+    length > 0 && !shell_window_class(&from_wide(&class_name))
+}
+
+fn visible_frame(window: HWND, overlay: HWND, bounds: &Rect) -> Option<Rect> {
+    if window.is_null()
+        || window == overlay
+        || unsafe { IsWindowVisible(window) } == 0
+        || unsafe { IsIconic(window) } != 0
+        || window == unsafe { GetDesktopWindow() }
+        || window == unsafe { GetShellWindow() }
+    {
         return None;
     }
     let mut cloaked = 0u32;
@@ -628,7 +714,6 @@ fn foreground_cutout(overlay: HWND, bounds: &Rect) -> Option<Rect> {
             size_of::<RECT>() as u32,
         )
     } < 0
-        || unsafe { GetForegroundWindow() } != foreground
         || unsafe { IsWindow(window) } == 0
     {
         return None;
@@ -647,7 +732,7 @@ fn foreground_cutout(overlay: HWND, bounds: &Rect) -> Option<Rect> {
 fn overlay_region(
     bounds: &Rect,
     blinds: Option<BlindFrame>,
-    cutout: Option<&Rect>,
+    layers: &[WindowLayer],
 ) -> Result<OwnedRegion, String> {
     let (width, height) = overlay_dimensions(bounds).ok_or_else(|| "黑幕范围无效".to_owned())?;
     let cover = if let Some(frame) = blinds {
@@ -655,8 +740,18 @@ fn overlay_region(
     } else {
         OwnedRegion::rectangle(0, 0, width, height)?
     };
-    if let Some(cutout) = cutout {
-        let hole = OwnedRegion::rectangle(cutout.left, cutout.top, cutout.right, cutout.bottom)?;
+    if !layers.is_empty() {
+        // Reconstruct only exposed portions, so a window in front of a
+        // whitelisted app doesn't inherit its opening in the blackout.
+        let hole = OwnedRegion::rectangle(0, 0, 0, 0)?;
+        for layer in layers.iter().rev() {
+            let r = &layer.rect;
+            let area = OwnedRegion::rectangle(r.left, r.top, r.right, r.bottom)?;
+            let operation = if layer.reveal { RGN_OR } else { RGN_DIFF };
+            if unsafe { CombineRgn(hole.0, hole.0, area.0, operation) } == 0 {
+                return Err(win_error("计算窗口可见区域失败"));
+            }
+        }
         // NULLREGION (1) is valid: a maximized foreground window can fill the screen.
         if unsafe { CombineRgn(cover.0, cover.0, hole.0, RGN_DIFF) } == 0 {
             return Err(win_error("计算黑幕覆盖区域失败"));
@@ -669,8 +764,8 @@ fn overlay_region(
 struct OverlayCoverage {
     bounds: Option<Rect>,
     blinds: Option<BlindFrame>,
-    show_active_window: bool,
-    last_cutout: Option<Rect>,
+    policy: WindowPolicy,
+    layers: Vec<WindowLayer>,
     region_current: bool,
     tracking: bool,
     last_refresh_error: Option<String>,
@@ -704,7 +799,8 @@ impl OverlayCoverage {
         self.clear_render_cache();
         self.bounds = None;
         self.blinds = None;
-        self.show_active_window = false;
+        self.policy = WindowPolicy::default();
+        self.layers.clear();
         self.region_current = false;
         self.last_refresh_error = None;
         unsafe { ShowWindow(window, SW_HIDE) };
@@ -715,31 +811,31 @@ impl OverlayCoverage {
         if unsafe { SetWindowRgn(window, null_mut(), 1) } == 0 {
             return Err(win_error("恢复完整黑幕覆盖失败"));
         }
-        self.last_cutout = None;
+        self.layers.clear();
         self.region_current = true;
         Ok(())
     }
 
-    fn refresh_region(&mut self, window: HWND) -> Result<(), String> {
+    fn refresh_region(&mut self, window: HWND, scan: bool) -> Result<(), String> {
         let Some(bounds) = self.bounds.as_ref() else {
             return Ok(());
         };
-        let cutout = self
-            .show_active_window
-            .then(|| foreground_cutout(window, bounds))
-            .flatten();
-        if self.region_current && self.last_cutout == cutout {
+        if scan {
+            let layers = self.policy.layers(window, bounds);
+            self.region_current &= self.layers == layers;
+            self.layers = layers;
+        }
+        if self.region_current {
             return Ok(());
         }
-        if self.blinds.is_some() || cutout.is_some() {
-            let applied = overlay_region(bounds, self.blinds, cutout.as_ref())
+        if self.blinds.is_some() || !self.layers.is_empty() {
+            let applied = overlay_region(bounds, self.blinds, &self.layers)
                 .and_then(|region| region.transfer_to_window(window));
             if let Err(error) = applied {
                 // Do not leave a stale opening on a previous foreground window.
                 let _ = self.clear_region(window);
                 return Err(error);
             }
-            self.last_cutout = cutout;
             self.region_current = true;
             Ok(())
         } else {
@@ -748,7 +844,7 @@ impl OverlayCoverage {
     }
 
     fn tick(&mut self, window: HWND) {
-        match self.refresh_region(window) {
+        match self.refresh_region(window, true) {
             Ok(()) => self.last_refresh_error = None,
             Err(error) => {
                 if !self.region_current {
@@ -770,7 +866,7 @@ fn cover_window(
     window: HWND,
     bounds: Rect,
     frame: OverlayFrame,
-    show_active_window: bool,
+    policy: WindowPolicy,
     coverage: &mut OverlayCoverage,
 ) -> Result<(), String> {
     let Some((width, height)) = overlay_dimensions(&bounds) else {
@@ -781,7 +877,8 @@ fn cover_window(
         coverage.hide(window);
         return Ok(());
     }
-    if coverage.bounds.as_ref() != Some(&bounds) {
+    let moved = coverage.bounds.as_ref() != Some(&bounds);
+    if moved {
         // A new monitor has a different local region coordinate space.
         unsafe { ShowWindow(window, SW_HIDE) };
         coverage.region_current = false;
@@ -791,17 +888,23 @@ fn cover_window(
         coverage.blinds = frame.blinds;
         coverage.region_current = false;
     }
-    coverage.show_active_window = show_active_window;
-    if !show_active_window {
+    let scan = moved || coverage.policy != policy;
+    coverage.policy = policy;
+    if !coverage.policy.tracking() {
         coverage.stop_tracking(window);
     }
-    if let Err(error) = coverage.refresh_region(window) {
+    if let Err(error) = coverage.refresh_region(window, scan) {
         coverage.hide(window);
         return Err(error);
     }
-    if show_active_window && !coverage.tracking {
-        if unsafe { SetTimer(window, FOREGROUND_TIMER, FOREGROUND_POLL_MILLISECONDS, None) } == 0 {
-            let error = win_error("启动活跃窗口跟踪失败");
+    if coverage.policy.tracking() && !coverage.tracking {
+        let interval = if coverage.policy.active {
+            FOREGROUND_POLL_MILLISECONDS
+        } else {
+            100
+        };
+        if unsafe { SetTimer(window, FOREGROUND_TIMER, interval, None) } == 0 {
+            let error = win_error("启动窗口跟踪失败");
             let _ = coverage.clear_region(window);
             coverage.hide(window);
             return Err(error);
@@ -899,12 +1002,12 @@ fn overlay_thread(
         if message.message == OVERLAY_MESSAGE {
             while let Ok(command) = receiver.try_recv() {
                 match command {
-                    OverlayCommand::Cover(bounds, frame, show_active_window, response) => {
+                    OverlayCommand::Cover(bounds, frame, policy, response) => {
                         let _ = response.send(cover_window(
                             window,
                             bounds,
                             frame,
-                            show_active_window,
+                            policy,
                             &mut coverage,
                         ));
                     }
@@ -972,16 +1075,11 @@ impl Overlay {
         &self,
         bounds: Rect,
         frame: OverlayFrame,
-        show_active_window: bool,
+        policy: WindowPolicy,
     ) -> Result<(), String> {
         let (response, result) = mpsc::sync_channel(1);
         self.sender
-            .send(OverlayCommand::Cover(
-                bounds,
-                frame,
-                show_active_window,
-                response,
-            ))
+            .send(OverlayCommand::Cover(bounds, frame, policy, response))
             .map_err(|_| "黑幕线程已经关闭".to_owned())?;
         self.wake()?;
         result
@@ -1346,6 +1444,84 @@ mod tests {
         assert!(!shell_window_class("ApplicationFrameWindow"));
     }
 
+    fn opening(rect: &Rect) -> WindowLayer {
+        WindowLayer {
+            rect: rect.clone(),
+            reveal: true,
+        }
+    }
+
+    #[test]
+    fn whitelist_switch_and_foreground_switch_are_independent() {
+        use crate::config::AppSettings;
+        for show_active_window in [false, true] {
+            for show_whitelisted_apps in [false, true] {
+                let mut settings = AppSettings {
+                    show_active_window,
+                    show_whitelisted_apps,
+                    ..Default::default()
+                };
+                assert_eq!(WindowPolicy::new(&settings).tracking(), show_active_window);
+                settings.app_whitelist.push(r"C:\Apps\Player.exe".into());
+                let policy = WindowPolicy::new(&settings);
+                assert_eq!(policy.active, show_active_window);
+                assert_eq!(
+                    policy.paths.contains(r"c:\apps\player.exe"),
+                    show_whitelisted_apps
+                );
+                assert!(!policy.paths.contains(r"d:\apps\player.exe"));
+                assert_eq!(
+                    policy.tracking(),
+                    show_active_window || show_whitelisted_apps
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_openings_respect_overlapping_unlisted_windows_and_blinds() {
+        use crate::config::BlackoutStyle::*;
+        let stripe = |left, right| Rect {
+            left,
+            right,
+            top: 0,
+            bottom: 480,
+        };
+        let layers = [
+            opening(&stripe(200, 300)),
+            WindowLayer {
+                rect: stripe(150, 350),
+                reveal: false,
+            },
+            opening(&stripe(50, 400)),
+            opening(&stripe(450, 500)),
+        ];
+        for style in [Fade, Instant, Blinds, PerspectiveBlinds] {
+            let region = overlay_region(
+                &stripe(0, 640),
+                OverlayFrame::new(style, 190).blinds,
+                &layers,
+            )
+            .unwrap();
+            for (x, covered) in [
+                (10, true),
+                (100, false),
+                (175, true),
+                (250, false),
+                (325, true),
+                (375, false),
+                (425, true),
+                (475, false),
+            ] {
+                assert_eq!(
+                    unsafe { PtInRegion(region.0, x, 12) } != 0,
+                    covered,
+                    "{style:?} at {x}"
+                );
+            }
+        }
+    }
+
     struct HiddenWindow(HWND);
 
     impl HiddenWindow {
@@ -1384,6 +1560,51 @@ mod tests {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    fn whitelist_tracks_multiple_nonactivated_windows_offscreen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN};
+        let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } - 1500;
+        let bounds = Rect {
+            left,
+            top: 0,
+            right: left + 1400,
+            bottom: 480,
+        };
+        let first = HiddenWindow::new();
+        let second = HiddenWindow::new();
+        let policy = WindowPolicy::new(&crate::config::AppSettings {
+            show_whitelisted_apps: true,
+            app_whitelist: vec![apps::image_path(std::process::id(), &mut vec![0; 32768]).unwrap()],
+            ..Default::default()
+        });
+        for (hwnd, x) in [(first.0, left), (second.0, left + 700)] {
+            assert_ne!(
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        x,
+                        10,
+                        600,
+                        400,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                },
+                0
+            );
+        }
+        let uncovered = || {
+            let layers = policy.layers(null_mut(), &bounds);
+            let cover = overlay_region(&bounds, None, &layers).unwrap();
+            [300, 650, 1000].map(|x| unsafe { PtInRegion(cover.0, x, 100) == 0 })
+        };
+        assert_eq!(uncovered(), [true, false, true]);
+        unsafe { ShowWindow(first.0, SW_HIDE) };
+        assert_eq!(uncovered(), [false, false, true]);
+        unsafe { ShowWindow(second.0, SW_HIDE) };
+        assert_eq!(uncovered(), [false, false, false]);
     }
 
     #[test]
@@ -1546,7 +1767,7 @@ mod tests {
             overlay_region(
                 &bounds,
                 OverlayFrame::new(style, progress).blinds,
-                Some(&hole),
+                &[opening(&hole)],
             )
             .unwrap()
         };
@@ -1590,7 +1811,7 @@ mod tests {
         overlay_region(
             &bounds,
             OverlayFrame::new(BlackoutStyle::Blinds, 165).blinds,
-            Some(&hole),
+            &[opening(&hole)],
         )
         .unwrap()
         .transfer_to_window(window.0)
@@ -1616,7 +1837,7 @@ mod tests {
                 window.0,
                 bounds.clone(),
                 OverlayFrame::new(BlackoutStyle::Blinds, progress),
-                false,
+                WindowPolicy::default(),
                 &mut coverage,
             )
             .unwrap();
@@ -1658,7 +1879,7 @@ mod tests {
             right: 500,
             bottom: 400,
         };
-        overlay_region(&bounds, None, Some(&hole))
+        overlay_region(&bounds, None, &[opening(&hole)])
             .unwrap()
             .transfer_to_window(window.0)
             .unwrap();
@@ -1672,12 +1893,12 @@ mod tests {
         overlay_region(
             &bounds,
             None,
-            Some(&Rect {
+            &[opening(&Rect {
                 left: 0,
                 top: 0,
                 right: 640,
                 bottom: 480,
-            }),
+            })],
         )
         .unwrap()
         .transfer_to_window(window.0)
@@ -1687,13 +1908,13 @@ mod tests {
 
         let mut coverage = OverlayCoverage {
             bounds: Some(bounds),
-            last_cutout: Some(hole),
+            layers: vec![opening(&hole)],
             region_current: true,
             ..Default::default()
         };
-        coverage.refresh_region(window.0).unwrap();
+        coverage.refresh_region(window.0, true).unwrap();
         assert_eq!(unsafe { GetWindowRgn(window.0, readback.0) }, 0);
-        assert!(coverage.last_cutout.is_none());
+        assert!(coverage.layers.is_empty());
 
         assert_ne!(
             unsafe {

@@ -14,7 +14,7 @@ use fields::{Field, Spec, FIELDS};
 use gpui_kit::{
     component::{
         input::{Input, InputEvent, InputState},
-        select::{Select, SelectEvent, SelectItem, SelectState},
+        select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
         slider::{Slider, SliderEvent, SliderState, SliderValue},
         WindowExt,
     },
@@ -56,7 +56,7 @@ fn sample() -> Snapshot {
             },
             primary: false,
         }],
-        status: "界面预览 · 仅使用示例数据".into(),
+        status: "界面预览 · 修改不会写入设置".into(),
         brightness_dimmed: false,
         overlay_opacity: 0.,
         recovery_requires_confirmation: None,
@@ -157,6 +157,8 @@ pub struct Edits {
     mode: Option<Mode>,
     profile: Option<Profile>,
     active: Option<bool>,
+    show_whitelisted_apps: Option<bool>,
+    app_whitelist: Option<Vec<String>>,
     theme: Option<ThemeMode>,
     pub startup: Option<bool>,
 }
@@ -174,6 +176,12 @@ impl Edits {
         }
         if let Some(active) = self.active {
             base.show_active_window = active;
+        }
+        if let Some(enabled) = self.show_whitelisted_apps {
+            base.show_whitelisted_apps = enabled;
+        }
+        if let Some(paths) = &self.app_whitelist {
+            base.app_whitelist.clone_from(paths);
         }
         if let Some(theme) = self.theme {
             base.theme_mode = theme;
@@ -194,6 +202,24 @@ impl<T: Clone + PartialEq> SelectItem for Choice<T> {
     }
 }
 type Picker<T> = Entity<SelectState<Vec<Choice<T>>>>;
+type ProcessChoices = SearchableVec<Choice<String>>;
+
+fn app_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+fn process_choices(mut apps: Vec<(String, u32)>) -> ProcessChoices {
+    apps.sort_by_cached_key(|(path, _)| app_name(path).to_lowercase());
+    ProcessChoices::new(
+        apps.into_iter()
+            .map(|(path, pid)| {
+                let title = format!("{} · {pid}", app_name(&path));
+                Choice(path, title.into())
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn picker<T: Clone + PartialEq + 'static>(
     choices: Vec<Choice<T>>,
     selected: &T,
@@ -241,6 +267,8 @@ struct Settings {
     target: Picker<String>,
     mode: Picker<Mode>,
     blackout_style: Picker<BlackoutStyle>,
+    processes: Entity<SelectState<ProcessChoices>>,
+    loading_processes: bool,
     appearance: Picker<ThemeMode>,
     numbers: Vec<Number>,
     sender: Sender<Event>,
@@ -307,7 +335,31 @@ impl Settings {
             window,
             cx,
         );
+        let processes = cx.new(|cx| {
+            SelectState::new(ProcessChoices::new(vec![]), None, window, cx).searchable(true)
+        });
         let mut subscriptions = vec![
+            cx.subscribe_in(&processes, window, |this, picker, event, window, cx| {
+                if let SelectEvent::Confirm(Some(path)) = event {
+                    picker.update(cx, |state, cx| state.set_selected_index(None, window, cx));
+                    let mut draft = this.draft();
+                    if this.busy || !draft.show_whitelisted_apps {
+                        return;
+                    }
+                    let key = path.to_lowercase();
+                    if draft
+                        .app_whitelist
+                        .iter()
+                        .any(|item| item.to_lowercase() == key)
+                    {
+                        this.feedback = Some("应用已在白名单中");
+                        cx.notify();
+                        return;
+                    }
+                    draft.app_whitelist.push(path.clone());
+                    this.set_whitelist(draft.app_whitelist, cx);
+                }
+            }),
             cx.subscribe_in(&target, window, |this, _, event, window, cx| {
                 if let SelectEvent::Confirm(Some(id)) = event {
                     let old_target = this.draft().target_stable_id;
@@ -400,13 +452,15 @@ impl Settings {
             .collect();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let mut this = Self {
             snapshot,
             startup,
             edits: Edits::default(),
             target,
             mode,
             blackout_style,
+            processes,
+            loading_processes: false,
             appearance,
             numbers,
             sender,
@@ -420,7 +474,40 @@ impl Settings {
                 ImageFormat::Png,
                 include_bytes!("../../../assets/fishcreen.png").to_vec(),
             )),
+        };
+        if this.snapshot.settings.show_whitelisted_apps {
+            this.refresh_processes(window, cx);
         }
+        this
+    }
+
+    fn set_whitelist(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.edits.app_whitelist = (paths != self.snapshot.settings.app_whitelist).then_some(paths);
+        self.changed(cx);
+    }
+
+    fn refresh_processes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading_processes {
+            return;
+        }
+        self.loading_processes = true;
+        self.error = None;
+        cx.notify();
+        let scan = cx.background_spawn(async { native::apps::running_apps() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = scan.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.loading_processes = false;
+                match result {
+                    Ok(apps) => this.processes.update(cx, |state, cx| {
+                        state.set_items(process_choices(apps), window, cx);
+                    }),
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn draft(&self) -> AppSettings {

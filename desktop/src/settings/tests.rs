@@ -129,6 +129,97 @@ fn settings_controls_and_failed_submission_keep_the_draft(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn process_picker_adds_once_and_keeps_the_list_when_disabled(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(2000.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("whitelist-enabled", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let path = r"C:\Test\Player.exe";
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).loading_processes);
+        let picker = view.read(cx).processes.clone();
+        picker.update(cx, |state, cx| {
+            state.set_items(
+                super::process_choices(vec![(r"C:\Test\Editor.exe".into(), 64), (path.into(), 42)]),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("process-picker", cx);
+        window.input("play", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let settings = view.read(cx);
+        assert_eq!(settings.draft().app_whitelist, [path]);
+        assert!(settings.processes.read(cx).selected_value().is_none());
+        assert!(!settings.draft().show_active_window);
+        window.click("process-picker", cx);
+        window.input("42", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(view.read(cx).draft().app_whitelist, [path]);
+        window.render_frame(cx);
+        window.click("active", cx);
+        window.click("whitelist-enabled", cx);
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), Some(reply)) = rx.try_recv().unwrap() else {
+        panic!("expected whitelist update");
+    };
+    let mut applied = sample();
+    applied.settings.mode = Mode::Movie;
+    applied.settings = edits.merge(applied.settings);
+    assert_eq!(applied.settings.mode, Mode::Movie);
+    assert!(applied.settings.show_active_window);
+    assert!(!applied.settings.show_whitelisted_apps);
+    assert_eq!(applied.settings.app_whitelist, [path]);
+    reply.try_send(Ok((applied, false))).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).dirty());
+        window.click("whitelist-enabled", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("remove-app", 0usize), cx);
+        assert!(view.read(cx).draft().app_whitelist.is_empty());
+        assert_eq!(view.read(cx).snapshot.settings.app_whitelist, [path]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     use super::BlackoutStyle;
     cx.update(gpui_kit::init);
@@ -202,8 +293,14 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
 fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(420.), px(520.)), |window, cx| {
+        let mut initial = sample();
+        initial.settings.show_whitelisted_apps = true;
+        initial
+            .settings
+            .app_whitelist
+            .push(r"C:\Test\Player.exe".into());
         let content =
-            cx.new(|cx| Settings::new(sample(), false, async_channel::unbounded().0, window, cx));
+            cx.new(|cx| Settings::new(initial, false, async_channel::unbounded().0, window, cx));
         Root::new(content, window, cx)
     });
     cx.update_window(handle.into(), |_, window, cx| {

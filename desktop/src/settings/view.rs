@@ -6,6 +6,7 @@ use gpui_kit::{
         h_flex,
         scroll::ScrollableElement,
         switch::Switch,
+        tooltip::Tooltip,
         v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable,
     },
     prelude::FluentBuilder,
@@ -254,6 +255,72 @@ impl Settings {
             )
     }
 
+    fn whitelist(&self, paths: &[String], cx: &Context<Self>) -> Div {
+        let disabled = self.busy || self.loading_processes;
+        v_flex()
+            .gap_2()
+            .pb_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Select::new(&self.processes)
+                                .id("process-picker")
+                                .accessibility_label("从当前进程添加应用")
+                                .placeholder(if self.loading_processes {
+                                    "正在读取进程…"
+                                } else {
+                                    "从当前进程添加应用"
+                                })
+                                .search_placeholder("搜索进程名或 PID")
+                                .w_full()
+                                .disabled(disabled),
+                        ),
+                    )
+                    .child(
+                        Button::new("refresh-processes")
+                            .icon(IconName::RotateCw)
+                            .accessibility_label("刷新进程列表")
+                            .tooltip("刷新进程列表")
+                            .disabled(disabled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.refresh_processes(window, cx)
+                            })),
+                    ),
+            )
+            .children(paths.iter().enumerate().map(|(index, path)| {
+                let name = app_name(path).to_owned();
+                let remove_path = path.clone();
+                let path = path.clone();
+                h_flex()
+                    .gap_2()
+                    .pl_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .id(("app-path", index))
+                            .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        Button::new(("remove-app", index))
+                            .ghost()
+                            .small()
+                            .label("移除")
+                            .accessibility_label(format!("移除 {name}"))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut paths = this.draft().app_whitelist;
+                                paths.retain(|entry| entry != &remove_path);
+                                this.set_whitelist(paths, cx);
+                            })),
+                    )
+            }))
+    }
+
     fn content(&self, compact: bool, cx: &Context<Self>) -> Div {
         let draft = self.draft();
         let p = Self::profile(&draft);
@@ -362,13 +429,32 @@ impl Settings {
                     number(Field::Idle),
                     toggle(
                         "active",
-                        "显示活跃窗口",
+                        "显示活跃应用窗口",
                         draft.show_active_window,
                         |this, v, _, cx| {
-                            this.edits.active = Some(v);
+                            this.edits.active =
+                                (v != this.snapshot.settings.show_active_window).then_some(v);
                             this.changed(cx);
                         },
                     ),
+                    v_flex()
+                        .child(toggle(
+                            "whitelist-enabled",
+                            "显示白名单应用窗口",
+                            draft.show_whitelisted_apps,
+                            |this, enabled, window, cx| {
+                                this.edits.show_whitelisted_apps = (enabled
+                                    != this.snapshot.settings.show_whitelisted_apps)
+                                    .then_some(enabled);
+                                if enabled {
+                                    this.refresh_processes(window, cx);
+                                }
+                                this.changed(cx);
+                            },
+                        ))
+                        .when(draft.show_whitelisted_apps, |e| {
+                            e.child(self.whitelist(&draft.app_whitelist, cx))
+                        }),
                     row(
                         "熄屏样式",
                         None,
