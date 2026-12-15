@@ -382,9 +382,7 @@ impl Settings {
         let blackout_style = picker(
             vec![
                 Choice(BlackoutStyle::Fade, "渐变黑屏（默认）".into()),
-                Choice(BlackoutStyle::Blinds, "百叶窗-1".into()),
-                Choice(BlackoutStyle::PerspectiveBlinds, "百叶窗-2".into()),
-                Choice(BlackoutStyle::VintageBlinds, "百叶窗-3".into()),
+                Choice(BlackoutStyle::Blinds, "百叶窗".into()),
                 Choice(BlackoutStyle::Instant, "直接黑屏".into()),
             ],
             &profile.blackout_style,
@@ -832,8 +830,10 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A second input may already contain a new value while its Change
+        // event is still queued. Preserve it when syncing the first field.
+        let mut p = self.capture_number_edits(cx);
         self.numbers[spec.field as usize].pending = false;
-        let mut p = Self::profile(&self.draft());
         if spec.ticks(&p) != value {
             spec.write(&mut p, value);
             self.custom(p, window, cx);
@@ -870,14 +870,17 @@ impl Settings {
             self.run(Operation::Apply(self.edits.clone()), close, window, cx);
         }
     }
-    fn validate_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // A keyboard shortcut can arrive before the input's deferred Change event.
+    fn capture_number_edits(&mut self, cx: &App) -> Profile {
         let draft = self.draft();
         let profile = Self::profile(&draft);
         for n in &mut self.numbers {
             n.pending = n.spec.enabled(&profile, draft.hardware_dimming_enabled)
                 && n.input.read(cx).value().as_ref() != n.spec.display(&profile);
         }
+        profile
+    }
+    fn validate_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.capture_number_edits(cx);
         for spec in &FIELDS {
             if !self.commit_number(spec, window, cx) {
                 self.numbers[spec.field as usize]

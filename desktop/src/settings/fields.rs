@@ -1,4 +1,4 @@
-use crate::config::{Profile, MAX_SLATS, MIN_SLATS};
+use crate::config::{Profile, MAX_CLOSE_MS, MAX_SLATS, MIN_CLOSE_MS, MIN_SLATS};
 
 /// Slider ticks use integers, including for tenths of a second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,8 @@ pub(super) enum Field {
     Idle,
     Uncover,
     SlatCount,
+    SlatClose,
+    SlatBrightness,
 }
 
 pub(super) struct Spec {
@@ -24,7 +26,7 @@ pub(super) struct Spec {
 }
 
 use Field::*;
-pub(super) const FIELDS: [Spec; 9] = [
+pub(super) const FIELDS: [Spec; 11] = [
     Spec {
         field: Leave,
         id: "leave",
@@ -97,13 +99,29 @@ pub(super) const FIELDS: [Spec; 9] = [
         max: MAX_SLATS,
         unit: "片",
     },
+    Spec {
+        field: SlatClose,
+        id: "slat-close",
+        label: "闭合时间",
+        min: MIN_CLOSE_MS / 100,
+        max: MAX_CLOSE_MS / 100,
+        unit: "秒",
+    },
+    Spec {
+        field: SlatBrightness,
+        id: "slat-brightness",
+        label: "初始亮度",
+        min: 0,
+        max: 100,
+        unit: "%",
+    },
 ];
 
 impl Spec {
     pub fn enabled(&self, p: &Profile, hardware_dimming: bool) -> bool {
         match self.field {
             Idle | Uncover => true,
-            SlatCount => p.blackout_style.has_slats(),
+            SlatCount | SlatClose | SlatBrightness => p.blackout_style.has_slats(),
             _ if !hardware_dimming => false,
             Fade => p.brightness_fade_enabled,
             FadeFrames | Exponent => {
@@ -114,7 +132,10 @@ impl Spec {
         }
     }
     fn tenths(&self) -> bool {
-        !matches!(self.field, Idle | FadeFrames | RestoreFrames | SlatCount)
+        !matches!(
+            self.field,
+            Idle | FadeFrames | RestoreFrames | SlatCount | SlatBrightness
+        )
     }
     pub fn parse(&self, text: &str) -> Result<u32, String> {
         let number = text
@@ -145,6 +166,8 @@ impl Spec {
             Idle => (p.idle_blackout_milliseconds + 500) / 1000,
             Uncover => (p.blackout_recovery_milliseconds + 50) / 100,
             SlatCount => p.slat_count,
+            SlatClose => (p.slat_close_milliseconds + 50) / 100,
+            SlatBrightness => p.slat_brightness,
         }
     }
     pub fn write(&self, p: &mut Profile, value: u32) {
@@ -159,6 +182,8 @@ impl Spec {
             Idle => p.idle_blackout_milliseconds = value * 1000,
             Uncover => p.blackout_recovery_milliseconds = value * 100,
             SlatCount => p.slat_count = value,
+            SlatClose => p.slat_close_milliseconds = value * 100,
+            SlatBrightness => p.slat_brightness = value,
         }
     }
 }

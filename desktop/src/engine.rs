@@ -806,7 +806,7 @@ impl Controller {
                 self.overlay_animation.set_target(1.0, Duration::ZERO, now);
             }
         } else if actions.blackout {
-            let duration = profile.blackout_style.close_duration();
+            let duration = profile.close_duration();
             let threshold = self.last_movement
                 + Duration::from_millis(profile.idle_blackout_milliseconds as u64);
             self.overlay_animation.set_target(1.0, duration, threshold);
@@ -916,9 +916,7 @@ impl Controller {
     }
 
     fn set_overlay(&mut self, target: &Monitor, opacity: f64) {
-        let alpha = opacity_alpha(opacity);
-        let opacity = f64::from(alpha) / 255.0;
-        if alpha == 0 {
+        if opacity <= 0.0 {
             if self.overlay_bounds.is_some() || self.opacity > 0.0 {
                 let _ = self.overlay.hide();
             }
@@ -926,15 +924,18 @@ impl Controller {
             self.overlay_bounds = None;
             return;
         }
-        if alpha == opacity_alpha(self.opacity)
-            && self.overlay_bounds.as_ref() == Some(&target.bounds)
-        {
+        let profile = self.settings.get_effective_profile();
+        let same_frame = if profile.blackout_style.has_slats() {
+            opacity == self.opacity
+        } else {
+            opacity_alpha(opacity) == opacity_alpha(self.opacity)
+        };
+        if same_frame && self.overlay_bounds.as_ref() == Some(&target.bounds) {
             return;
         }
-        let profile = self.settings.get_effective_profile();
         match self.overlay.cover(
             target.bounds.clone(),
-            OverlayFrame::new(profile.blackout_style, alpha, profile.slat_count),
+            OverlayFrame::from_profile(&profile, opacity),
             self.window_policy.clone(),
         ) {
             Ok(()) => {

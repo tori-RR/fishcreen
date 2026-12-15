@@ -11,11 +11,12 @@ pub(crate) struct Finish {
     pub pixels: Vec<u32>,
 }
 
-fn palette(progress: f64) -> [u32; 256] {
+fn palette(progress: f64, brightness: u32) -> [u32; 256] {
     // Late dusk: retain contrast as the first blades turn, then extinguish
     // the highlights as well as the shadows before switching to solid black.
     let t = ((progress - 0.32) / 0.68).clamp(0., 1.);
-    let light = (1. - 0.18 * progress) * (1. - t * t * (3. - 2. * t));
+    let light =
+        (f64::from(brightness) / 100.) * (1. - 0.18 * progress) * (1. - t * t * (3. - 2. * t));
     std::array::from_fn(|i| {
         let v = i as f64 * light;
         let r = v.round() as u32;
@@ -32,7 +33,7 @@ impl Finish {
         let stride = self.stride();
         self.pixels.resize(stride * height as usize, 0);
         self.pixels.fill(0);
-        let colors = palette(frame.progress());
+        let colors = palette(frame.progress(), frame.brightness);
         let sunlight: [i32; SAMPLES] = std::array::from_fn(|x| {
             let u = x as f64 / stride as f64;
             (22. * u - 44. * (u - 0.56).powi(2)) as i32
@@ -104,6 +105,35 @@ mod tests {
     }
 
     #[test]
+    fn brightness_scales_the_finish_without_changing_the_selected_edge() {
+        use crate::config::Profile;
+        let mut finish = Finish::default();
+        for perspective in [false, true] {
+            let mut light = 0;
+            for level in [0, 25, 50, 100] {
+                let profile = Profile {
+                    blackout_style: BlackoutStyle::Blinds,
+                    slat_brightness: level,
+                    slat_perspective: perspective,
+                    ..Profile::daily()
+                };
+                let f = OverlayFrame::from_profile(&profile, 0.45).blinds.unwrap();
+                assert_eq!(f.slats(800, 900).any(|s| s.right_inset > 0), perspective);
+                assert_eq!(f.vintage(), level != 0);
+                finish.render(f, 800, 900);
+                let red = finish.pixels[6 * finish.stride() + 100] >> 16;
+                if level == 0 {
+                    assert_eq!(red, 0);
+                } else {
+                    assert!(red > light);
+                }
+                light = red;
+                assert_eq!(OverlayFrame::from_profile(&profile, 1.).blinds, None);
+            }
+        }
+    }
+
+    #[test]
     fn leaves_overlap_cast_a_shadow_and_reverse_exactly() {
         let mut finish = Finish::default();
         let f = frame(155);
@@ -127,9 +157,9 @@ mod tests {
 
     #[test]
     fn global_light_falls_to_black_and_tiny_surfaces_clip_the_last_blade() {
-        let mut previous = palette(0.);
+        let mut previous = palette(0., 100);
         for step in 1..=255 {
-            let current = palette(step as f64 / 255.);
+            let current = palette(step as f64 / 255., 100);
             assert!(previous.iter().zip(current).all(|(&a, b)| a >= b));
             previous = current;
         }

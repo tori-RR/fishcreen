@@ -6,6 +6,7 @@ use gpui_kit::{
         h_flex,
         scroll::ScrollableElement,
         switch::Switch,
+        tab::{Tab, TabBar},
         tooltip::Tooltip,
         v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable,
     },
@@ -651,7 +652,33 @@ impl Settings {
                     ),
                 ];
                 if p.blackout_style.has_slats() {
+                    let tabs = TabBar::new("slat-style")
+                        .segmented()
+                        .w_full()
+                        .selected_index(usize::from(p.slat_perspective))
+                        .children(["风格 1", "风格 2"].map(|label| {
+                            Tab::new()
+                                .label(label)
+                                .flex_1()
+                                .justify_center()
+                                .disabled(self.busy)
+                        }))
+                        .on_click(cx.listener(|this, index: &usize, window, cx| {
+                            let mut profile = Self::profile(&this.draft());
+                            if profile.slat_perspective != (*index == 1) {
+                                profile.slat_perspective = *index == 1;
+                                this.custom(profile, window, cx);
+                            }
+                        }));
+                    rows.push(row(
+                        "叶片风格",
+                        None,
+                        div().id("slat-tabs").w(width).flex_shrink_0().child(tabs),
+                        false,
+                    ));
                     rows.push(number(Field::SlatCount));
+                    rows.push(number(Field::SlatClose));
+                    rows.push(number(Field::SlatBrightness));
                 }
                 rows.push(number(Field::Uncover));
                 section(IconName::Moon, "空闲熄屏", rows, cx)

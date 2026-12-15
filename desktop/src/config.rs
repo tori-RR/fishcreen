@@ -28,6 +28,7 @@ pub enum BlackoutStyle {
     #[default]
     Fade,
     Blinds,
+    // Read legacy settings and preset JSON. Profile::normalize folds these into Blinds.
     PerspectiveBlinds,
     VintageBlinds,
     Instant,
@@ -35,6 +36,8 @@ pub enum BlackoutStyle {
 
 pub const MIN_SLATS: u32 = 10;
 pub const MAX_SLATS: u32 = 50;
+pub const MIN_CLOSE_MS: u32 = 500;
+pub const MAX_CLOSE_MS: u32 = 10_000;
 
 impl BlackoutStyle {
     pub fn has_slats(self) -> bool {
@@ -57,6 +60,9 @@ pub struct Profile {
     pub brightness_fade_enabled: bool,
     pub blackout_style: BlackoutStyle,
     pub slat_count: u32,
+    pub slat_perspective: bool,
+    pub slat_brightness: u32,
+    pub slat_close_milliseconds: u32,
     pub brightness_fade_frames: u32,
     pub brightness_fade_exponent: f64,
 }
@@ -79,6 +85,9 @@ impl Profile {
             brightness_fade_enabled: true,
             blackout_style: BlackoutStyle::Fade,
             slat_count: 16,
+            slat_perspective: false,
+            slat_brightness: 0,
+            slat_close_milliseconds: 3000,
             brightness_fade_frames: 30,
             brightness_fade_exponent: 2.4,
         }
@@ -95,6 +104,22 @@ impl Profile {
         self.leave_delay_milliseconds = self.leave_delay_milliseconds.clamp(500, 10_000);
         self.idle_blackout_milliseconds = self.idle_blackout_milliseconds.clamp(5000, 300_000);
         self.blackout_recovery_milliseconds = self.blackout_recovery_milliseconds.clamp(100, 5000);
+        if matches!(
+            self.blackout_style,
+            BlackoutStyle::PerspectiveBlinds | BlackoutStyle::VintageBlinds
+        ) {
+            self.slat_perspective = true;
+            self.slat_brightness = if self.blackout_style == BlackoutStyle::VintageBlinds {
+                100
+            } else {
+                0
+            };
+            self.blackout_style = BlackoutStyle::Blinds;
+        }
+        self.slat_brightness = self.slat_brightness.min(100);
+        self.slat_close_milliseconds = self
+            .slat_close_milliseconds
+            .clamp(MIN_CLOSE_MS, MAX_CLOSE_MS);
         self.slat_count = self.slat_count.clamp(MIN_SLATS, MAX_SLATS);
         self.brightness_recovery_milliseconds = self.brightness_recovery_milliseconds.min(1000);
         self.brightness_recovery_frames = self.brightness_recovery_frames.clamp(1, 30);
@@ -319,6 +344,11 @@ fn parse_settings(text: &str) -> AppSettings {
         "CustomBlackoutRecoveryMilliseconds"
     );
     number!(slat_count, "CustomSlatCount");
+    number!(slat_brightness, "CustomSlatBrightness");
+    number!(slat_close_milliseconds, "CustomSlatCloseMilliseconds");
+    if let Some(perspective) = get(&["CustomSlatPerspective"]).and_then(parse_bool) {
+        p.slat_perspective = perspective;
+    }
     number!(
         brightness_recovery_milliseconds,
         "CustomBrightnessRecoveryMilliseconds"
@@ -409,6 +439,7 @@ fn settings_text(settings: &AppSettings) -> String {
             "CustomBrightnessRecoveryFrames={}\r\nCustomBrightnessFadeDurationMilliseconds={}\r\n",
             "CustomBrightnessFadeEnabled={}\r\nCustomBlackoutFadeEnabled={}\r\n",
             "CustomBlackoutStyle={:?}\r\nCustomSlatCount={}\r\n",
+            "CustomSlatPerspective={}\r\nCustomSlatBrightness={}\r\nCustomSlatCloseMilliseconds={}\r\n",
             "CustomBrightnessFadeFrames={}\r\nCustomBrightnessFadeExponent={:.1}\r\n"
         ),
         settings.target_stable_id,
@@ -434,6 +465,9 @@ fn settings_text(settings: &AppSettings) -> String {
         p.blackout_style != BlackoutStyle::Instant,
         p.blackout_style,
         p.slat_count,
+        p.slat_perspective,
+        p.slat_brightness,
+        p.slat_close_milliseconds,
         p.brightness_fade_frames,
         p.brightness_fade_exponent,
     )
@@ -550,6 +584,33 @@ mod tests {
     }
 
     #[test]
+    fn legacy_blinds_and_saved_presets_migrate_without_losing_their_appearance() {
+        for (old, perspective, brightness) in [
+            ("Blinds", false, 0),
+            ("PerspectiveBlinds", true, 0),
+            ("VintageBlinds", true, 100),
+        ] {
+            let preset = serde_json::json!([{"id":1,"name":"night","mode":"Custom",
+                "profile":{"blackoutStyle":old,"slatCount":30}}]);
+            let mut settings = parse_settings(&format!(
+                "Mode=Custom\nCustomBlackoutStyle={old}\nCustomSlatCount=30\nPresets={preset}\nSelectedPreset=1"
+            ));
+            assert_eq!(settings.presets.len(), 1);
+            assert_eq!(settings.get_effective_profile(), settings.custom_profile);
+            let p = &mut settings.custom_profile;
+            assert_eq!(p.blackout_style, BlackoutStyle::Blinds);
+            assert_eq!(
+                (p.slat_perspective, p.slat_brightness),
+                (perspective, brightness)
+            );
+            assert_eq!((p.slat_count, p.slat_close_milliseconds), (30, 3000));
+            p.slat_brightness = 37;
+            p.slat_close_milliseconds = 6400;
+            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        }
+    }
+
+    #[test]
     fn blackout_style_migrates_the_switch_and_round_trips_all_choices() {
         use BlackoutStyle::*;
         for (text, style) in [
@@ -564,8 +625,6 @@ mod tests {
                 "CustomBlackoutStyle=bLiNdS\nCustomBlackoutFadeEnabled=False",
                 Blinds,
             ),
-            ("CustomBlackoutStyle=PerspectiveBlinds", PerspectiveBlinds),
-            ("CustomBlackoutStyle=VintageBlinds", VintageBlinds),
         ] {
             let settings = parse_settings(text);
             assert_eq!(settings.custom_profile.blackout_style, style);

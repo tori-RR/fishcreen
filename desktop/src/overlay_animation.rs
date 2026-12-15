@@ -1,18 +1,16 @@
 pub(crate) mod vintage;
 
-use crate::config::{BlackoutStyle, MAX_SLATS, MIN_SLATS};
+use crate::config::{BlackoutStyle, Profile, MAX_SLATS, MIN_SLATS};
 use std::time::{Duration, Instant};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
-impl BlackoutStyle {
-    pub fn close_duration(self) -> Duration {
-        match self {
-            Self::Fade => Duration::from_secs(5),
-            Self::Blinds | Self::PerspectiveBlinds | Self::VintageBlinds => {
-                Duration::from_millis(1400)
-            }
-            Self::Instant => Duration::ZERO,
+impl Profile {
+    pub fn close_duration(&self) -> Duration {
+        match self.blackout_style {
+            BlackoutStyle::Fade => Duration::from_secs(5),
+            BlackoutStyle::Instant => Duration::ZERO,
+            _ => Duration::from_millis(self.slat_close_milliseconds.into()),
         }
     }
 }
@@ -24,32 +22,45 @@ pub struct OverlayFrame {
 }
 
 impl OverlayFrame {
-    pub fn new(style: BlackoutStyle, progress: u8, slat_count: u32) -> Self {
-        // Both endpoints share the normal rectangular overlay. Instant still
-        // fades out on recovery, just like the old disabled fade switch.
-        if style.has_slats() && (1..255).contains(&progress) {
+    pub fn from_profile(profile: &Profile, opacity: f64) -> Self {
+        // Geometry needs finer steps than the 8-bit alpha channel for long
+        // transitions. Both endpoints use the normal rectangular overlay.
+        if profile.blackout_style.has_slats() && opacity > 0.0 && opacity < 1.0 {
             Self {
                 alpha: 255,
                 blinds: Some(BlindFrame {
-                    progress,
-                    count: slat_count.clamp(MIN_SLATS, MAX_SLATS),
-                    style,
+                    progress: (opacity * f64::from(u16::MAX)).round() as u16,
+                    count: profile.slat_count.clamp(MIN_SLATS, MAX_SLATS),
+                    perspective: profile.slat_perspective,
+                    brightness: profile.slat_brightness.min(100),
                 }),
             }
         } else {
             Self {
-                alpha: progress,
+                alpha: opacity_alpha(opacity),
                 blinds: None,
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn new(style: BlackoutStyle, progress: u8, slat_count: u32) -> Self {
+        let mut profile = Profile {
+            blackout_style: style,
+            slat_count,
+            ..Profile::daily()
+        };
+        profile.normalize();
+        Self::from_profile(&profile, f64::from(progress) / 255.)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlindFrame {
-    progress: u8,
+    progress: u16,
     count: u32,
-    style: BlackoutStyle,
+    perspective: bool,
+    brightness: u32,
 }
 
 pub struct Slat {
@@ -60,11 +71,11 @@ pub struct Slat {
 
 impl BlindFrame {
     pub fn vintage(self) -> bool {
-        self.style == BlackoutStyle::VintageBlinds
+        self.brightness > 0
     }
 
     pub fn progress(self) -> f64 {
-        f64::from(self.progress) / 255.0
+        f64::from(self.progress) / f64::from(u16::MAX)
     }
 
     /// Stagger the top edges through the first 46% of the timeline. Adjacent
@@ -88,7 +99,7 @@ impl BlindFrame {
             // A slat pivots around its top edge. Its visible height is length *
             // sin(angle), so its remaining depth is length * cos(angle). Project
             // that depth leftwards at the free corner, using the unrounded height.
-            let right_inset = if self.style != BlackoutStyle::Blinds {
+            let right_inset = if self.perspective {
                 let depth = length * (1.0 - fraction * fraction).sqrt();
                 (0.82 * depth).round().min(f64::from(width - 1)) as i32
             } else {
@@ -210,9 +221,10 @@ mod tests {
 
     fn blind_bands(height: i32, progress: u8) -> impl Iterator<Item = (i32, i32)> {
         BlindFrame {
-            progress,
+            progress: u16::from(progress) * 257,
             count: 16,
-            style: BlackoutStyle::Blinds,
+            perspective: false,
+            brightness: 0,
         }
         .slats(1440, height)
         .map(|s| (s.top, s.bottom))
@@ -221,7 +233,10 @@ mod tests {
     #[test]
     fn perspective_only_rotates_the_right_edge_and_reverses_without_a_jump() {
         use BlackoutStyle::{Blinds, PerspectiveBlinds};
-        assert_eq!(Blinds.close_duration(), PerspectiveBlinds.close_duration());
+        let profile = Profile {
+            blackout_style: Blinds,
+            ..Profile::daily()
+        };
         for progress in [0, 255] {
             assert_eq!(
                 OverlayFrame::new(Blinds, progress, 16),
@@ -252,12 +267,35 @@ mod tests {
         assert!(frame[15].right_inset > frame[8].right_inset);
         let start = Instant::now();
         let mut clock = OverlayAnimator::default();
-        clock.set_target(1., PerspectiveBlinds.close_duration(), start);
+        clock.set_target(1., profile.close_duration(), start);
         let wake = start + Duration::from_millis(700);
         let before = clock.tick(wake).unwrap();
         clock.set_target(0., Duration::from_millis(500), wake);
         assert_eq!(clock.value_at(wake), before);
         assert!(clock.tick(wake + Duration::from_millis(80)).unwrap() < before);
+    }
+
+    #[test]
+    fn slow_blinds_keep_frame_precision_and_finish_on_time() {
+        let profile = Profile {
+            blackout_style: BlackoutStyle::Blinds,
+            slat_close_milliseconds: 10_000,
+            ..Profile::daily()
+        };
+        let start = Instant::now();
+        let mut clock = OverlayAnimator::default();
+        clock.set_target(1., profile.close_duration(), start);
+        let halfway = start + Duration::from_secs(5);
+        let a = clock.tick(halfway).unwrap();
+        let b = clock.tick(halfway + FRAME_INTERVAL).unwrap();
+        assert_eq!(a, 0.5);
+        assert_eq!(opacity_alpha(a), opacity_alpha(b));
+        assert_ne!(
+            OverlayFrame::from_profile(&profile, a),
+            OverlayFrame::from_profile(&profile, b)
+        );
+        assert_eq!(clock.tick(start + Duration::from_secs(10)), Some(1.));
+        assert!(clock.next_deadline().is_none());
     }
 
     #[test]
@@ -296,8 +334,12 @@ mod tests {
     #[test]
     fn blinds_reverse_from_the_current_geometry_and_end_on_plain_frames() {
         use BlackoutStyle::{Blinds, Fade};
-        assert_eq!(Fade.close_duration(), Duration::from_secs(5));
-        assert_eq!(BlackoutStyle::Instant.close_duration(), Duration::ZERO);
+        assert_eq!(Profile::daily().close_duration(), Duration::from_secs(5));
+        assert_eq!(Profile::movie().close_duration(), Duration::ZERO);
+        let profile = Profile {
+            blackout_style: Blinds,
+            ..Profile::daily()
+        };
         assert_eq!(
             OverlayFrame::new(BlackoutStyle::Instant, 128, 16),
             OverlayFrame::new(Fade, 128, 16)
@@ -308,17 +350,18 @@ mod tests {
         );
         let mut animator = OverlayAnimator::default();
         let now = Instant::now();
-        let halfway = now + Blinds.close_duration() / 2;
-        animator.set_target(1., Blinds.close_duration(), now);
+        let halfway = now + profile.close_duration() / 2;
+        animator.set_target(1., profile.close_duration(), now);
         let progress = opacity_alpha(animator.tick(halfway).unwrap());
         assert_eq!(
             OverlayFrame::new(Blinds, progress, 16),
             OverlayFrame {
                 alpha: 255,
                 blinds: Some(BlindFrame {
-                    progress: 128,
+                    progress: 128 * 257,
                     count: 16,
-                    style: BlackoutStyle::Blinds
+                    perspective: false,
+                    brightness: 0,
                 })
             }
         );

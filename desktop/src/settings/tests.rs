@@ -460,16 +460,26 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(view.read(cx).draft().custom_profile.slat_count, 47);
-        window.click("blackout-style", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+        assert_eq!(window.find("slat-close").value(), Some("3.0"));
+        assert_eq!(window.find("slat-brightness").value(), Some("0"));
+        window.within("slat-tabs").click(1usize, cx);
+        assert!(view.read(cx).draft().custom_profile.slat_perspective);
+        for (id, value) in [("slat-close", "5.7"), ("slat-brightness", "62")] {
+            assert!(window.find(id).visible(), "{id} outside the window");
+            window.click(id, cx);
+            window.press("ctrl-a", cx);
+            window.input(value, cx);
+            assert_eq!(window.find(id).value(), Some(value), "{id} input");
+            window.press("enter", cx);
+        }
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
+        let profile = view.read(cx).draft().custom_profile;
         assert_eq!(
-            view.read(cx).draft().custom_profile.blackout_style,
-            BlackoutStyle::PerspectiveBlinds
+            (profile.slat_close_milliseconds, profile.slat_brightness),
+            (5700, 62)
         );
         window.click("blackout-style", cx);
         window.press("down", cx);
@@ -480,9 +490,20 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(
             view.read(cx).draft().custom_profile.blackout_style,
-            BlackoutStyle::VintageBlinds
+            BlackoutStyle::Instant
         );
+        assert!(window.find_all("slat-tabs").is_empty());
+        assert!(window.find_all("slat-close").is_empty());
+        window.click("blackout-style", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(window.find("slat-count").value(), Some("47"));
+        assert_eq!(window.find("slat-brightness").value(), Some("62"));
+        assert_eq!(window.find("slat-close").value(), Some("5.7"));
         window.click("apply", cx);
     })
     .unwrap();
@@ -493,10 +514,11 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     applied.settings = edits.merge(applied.settings);
     assert_eq!(applied.settings.get_effective_profile().slat_count, 47);
     assert!(!applied.settings.hardware_dimming_enabled);
-    assert_eq!(
-        applied.settings.get_effective_profile().blackout_style,
-        BlackoutStyle::VintageBlinds
-    );
+    let profile = applied.settings.get_effective_profile();
+    assert_eq!(profile.blackout_style, BlackoutStyle::Blinds);
+    assert!(profile.slat_perspective);
+    assert_eq!(profile.slat_brightness, 62);
+    assert_eq!(profile.slat_close_milliseconds, 5700);
     reply.try_send(Ok((applied, false))).unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
