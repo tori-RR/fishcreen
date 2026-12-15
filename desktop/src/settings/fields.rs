@@ -86,7 +86,7 @@ pub(super) const FIELDS: [Spec; 11] = [
     Spec {
         field: Uncover,
         id: "uncover",
-        label: "黑幕恢复时间",
+        label: "恢复时间",
         min: 1,
         max: 50,
         unit: "秒",

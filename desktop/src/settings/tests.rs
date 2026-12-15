@@ -411,6 +411,78 @@ fn process_picker_adds_once_and_keeps_the_list_when_disabled(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(420.), px(2400.)), |window, cx| {
+        let mut initial = sample();
+        initial.settings.mode = Mode::Off;
+        initial.settings.custom_profile.blackout_style = super::BlackoutStyle::Blinds;
+        let content = cx.new(|cx| Settings::new(initial, false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("preview-blackout").bounds().right() <= px(420.));
+        window.click("add-screen", cx);
+        window.click("active", cx);
+        window.within("slat-tabs").click(1usize, cx);
+        window.click("slat-brightness", cx);
+        window.press("ctrl-a", cx);
+        window.input("48", cx);
+        window.click("preview-blackout", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let Event::PreviewBlackout(request) = rx.try_recv().unwrap() else {
+        panic!("expected preview")
+    };
+    assert_eq!(request.targets, ["sample", "sample-2"]);
+    assert!(request.profile.slat_perspective);
+    assert_eq!(request.profile.slat_brightness, 48);
+    assert!(!request.errors.is_closed());
+    cx.update_window(handle.into(), |_, window, cx| {
+        let settings = view.read(cx);
+        assert!(settings.dirty() && settings.blackout_preview.is_some());
+        assert_eq!(settings.snapshot.settings.mode, Mode::Off);
+        assert!(request.policy == crate::native::WindowPolicy::new(&settings.draft()));
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(request.errors.is_closed());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("preview-blackout", cx);
+        window.click("preview-blackout", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let Event::PreviewBlackout(cancelled) = rx.try_recv().unwrap() else {
+        panic!("expected preview")
+    };
+    assert!(cancelled.errors.is_closed());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("preview-blackout", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let Event::PreviewBlackout(failed) = rx.try_recv().unwrap() else {
+        panic!("expected preview")
+    };
+    failed.errors.try_send("屏幕断开".into()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let settings = view.read(cx);
+        assert!(settings.dirty() && settings.blackout_preview.is_none());
+        assert_eq!(settings.error.as_deref(), Some("屏幕断开"));
+    });
+    assert!(rx.is_empty());
+}
+
+#[gpui_kit::test]
 fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     use super::BlackoutStyle;
     cx.update(gpui_kit::init);
@@ -424,10 +496,10 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     let view = view.unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(
-            window.find("blackout-style").bounds().left(),
-            window.find("theme").bounds().left()
-        );
+        let style = window.find("blackout-style").bounds();
+        assert!(window.find("preview-blackout").bounds().left() > style.right());
+        assert!(window.find("idle").bounds().bottom() < window.find("uncover").bounds().top());
+        assert!(window.find("uncover").bounds().bottom() < style.top());
         assert_eq!(
             view.read(cx).blackout_style.read(cx).selected_value(),
             Some(&BlackoutStyle::Fade)
@@ -448,7 +520,11 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
                 > window.find("blackout-style").bounds().bottom()
         );
         assert!(
-            window.find("slat-count").bounds().bottom() < window.find("uncover").bounds().top()
+            window.find("slat-brightness").bounds().bottom() < window.find("active").bounds().top()
+        );
+        assert!(
+            window.find("active").bounds().bottom()
+                < window.find("whitelist-enabled").bounds().top()
         );
         window.click("hardware-dimming", cx);
         window.click("slat-count", cx);

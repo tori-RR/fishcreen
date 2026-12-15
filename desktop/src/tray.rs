@@ -23,6 +23,7 @@ pub enum Event {
     Open,
     Refresh,
     ProbeDdc,
+    PreviewBlackout(crate::engine::PreviewRequest),
     SystemAppearanceChanged,
     PreviewTheme(Option<ThemeMode>),
     Exit,
@@ -187,6 +188,7 @@ pub fn start(
                     }
                 }
                 Event::ProbeDdc => engine.refresh_monitors(true),
+                Event::PreviewBlackout(request) => engine.preview_blackout(request),
                 Event::PreviewTheme(value) => preview = value,
                 Event::Refresh | Event::SystemAppearanceChanged => {}
             }

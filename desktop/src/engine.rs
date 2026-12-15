@@ -1,4 +1,7 @@
 mod ddc;
+mod preview;
+use preview::Preview;
+pub use preview::PreviewRequest;
 
 use crate::{
     brightness_transition::{run_transition, RealClock, TimingPolicy},
@@ -45,6 +48,7 @@ pub struct Engine {
 }
 
 enum Command {
+    Preview(PreviewRequest),
     Apply(AppSettings, Sender<Result<(), String>>),
     Restore(Sender<Result<(), String>>),
     ConfirmRecovery(String, Sender<Result<(), String>>),
@@ -164,6 +168,14 @@ impl Engine {
         self.apply_settings(settings)
     }
 
+    pub fn preview_blackout(&self, request: PreviewRequest) {
+        if let Err(mpsc::SendError(Command::Preview(request))) =
+            self.commands.send(Command::Preview(request))
+        {
+            let _ = request.errors.try_send("调光核心已停止".into());
+        }
+    }
+
     pub fn force_restore(&self) -> Result<(), String> {
         let (reply, result) = mpsc::channel();
         self.commands
@@ -227,6 +239,7 @@ impl Drop for Engine {
 // One cursor sample and monitor inventory drive all screens. Animations, DDC
 // cancellation, retries and durable original brightness belong to one panel.
 struct Runtime {
+    preview: Option<Preview>,
     panels: Vec<Controller>,
     probes: ddc::Probes,
     shared: Arc<Mutex<Snapshot>>,
@@ -262,6 +275,7 @@ impl Runtime {
         }
         let now = Instant::now();
         let mut runtime = Self {
+            preview: None,
             panels,
             probes: ddc::Probes::default(),
             shared,
@@ -421,6 +435,37 @@ impl Runtime {
         );
     }
 
+    fn stop_preview(&mut self) {
+        if let Some(preview) = self.preview.take() {
+            for panel in &mut self.panels {
+                if preview.covers(&panel.id) {
+                    panel.reset_activity();
+                }
+            }
+        }
+    }
+
+    fn start_preview(&mut self, request: PreviewRequest) {
+        if request.errors.is_closed() {
+            return;
+        }
+        self.stop_preview();
+        let errors = request.errors.clone();
+        match native::enumerate_monitors().and_then(|monitors| Preview::start(request, &monitors)) {
+            Ok(preview) => {
+                for panel in &mut self.panels {
+                    if preview.covers(&panel.id) {
+                        panel.hide_overlay();
+                    }
+                }
+                self.preview = Some(preview);
+            }
+            Err(error) => {
+                let _ = errors.try_send(error);
+            }
+        }
+    }
+
     fn run(mut self, commands: Receiver<Command>) {
         self.refresh_monitors(true);
         let mut shutdown_reply = None;
@@ -447,6 +492,13 @@ impl Runtime {
                 }
             }
             let now = Instant::now();
+            if self
+                .preview
+                .as_mut()
+                .is_some_and(|preview| !preview.advance(now))
+            {
+                self.stop_preview();
+            }
             if now >= self.next_cursor_check {
                 self.next_cursor_check = now + CURSOR_INTERVAL;
                 let paused = self.panels.iter().any(|p| p.confirming_recovery);
@@ -457,7 +509,9 @@ impl Runtime {
                         .iter()
                         .any(|p| p.may_need_restore && !native::is_concrete_monitor_id(&p.id));
                     for panel in &mut self.panels {
-                        if panel.sampling() {
+                        if panel.sampling()
+                            && !self.preview.as_ref().is_some_and(|p| p.covers(&panel.id))
+                        {
                             panel.check_cursor(now, &cursor, blocked);
                         }
                     }
@@ -478,19 +532,29 @@ impl Runtime {
                 .panels
                 .iter()
                 .map(|p| p.next_wait(now, self.next_cursor_check, self.next_monitor_refresh))
+                .chain(
+                    self.preview
+                        .as_ref()
+                        .and_then(Preview::deadline)
+                        .map(|at| at.saturating_duration_since(now).min(CURSOR_INTERVAL)),
+                )
                 .min()
                 .unwrap_or(CURSOR_INTERVAL);
             match commands.recv_timeout(timeout) {
+                Ok(Command::Preview(request)) => self.start_preview(request),
                 Ok(Command::Apply(settings, reply)) => {
+                    self.stop_preview();
                     let _ = reply.send(self.apply(settings));
                 }
                 Ok(Command::Restore(reply)) => {
+                    self.stop_preview();
                     for panel in &mut self.panels {
                         panel.restore();
                     }
                     let _ = reply.send(Ok(()));
                 }
                 Ok(Command::ConfirmRecovery(target, reply)) => {
+                    self.stop_preview();
                     if self
                         .panels
                         .iter()
@@ -517,6 +581,7 @@ impl Runtime {
             }
         }
         // Dispatch all restores before waiting, so slow displays share one deadline.
+        self.stop_preview();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut results = Vec::new();
         for panel in &mut self.panels {

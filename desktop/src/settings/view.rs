@@ -610,9 +610,81 @@ impl Settings {
             .child({
                 let mut rows = vec![
                     number(Field::Idle),
+                    number(Field::Uncover),
+                    row(
+                        "熄屏样式",
+                        None,
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(
+                                div().w(width).child(
+                                    Select::new(&self.blackout_style)
+                                        .id("blackout-style")
+                                        .accessibility_label("熄屏样式")
+                                        .w_full()
+                                        .disabled(self.busy),
+                                ),
+                            )
+                            .child(
+                                Button::new("preview-blackout")
+                                    .secondary()
+                                    .label(if self.blackout_preview.is_some() {
+                                        "停止"
+                                    } else {
+                                        "预览"
+                                    })
+                                    .accessibility_label(if self.blackout_preview.is_some() {
+                                        "停止预览"
+                                    } else {
+                                        "预览熄屏效果"
+                                    })
+                                    .tooltip(if self.blackout_preview.is_some() {
+                                        "停止预览 · Esc"
+                                    } else {
+                                        "在生效屏幕上预览一次"
+                                    })
+                                    .disabled(self.busy || self.window_pick.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_preview(window, cx)
+                                    })),
+                            ),
+                        false,
+                    ),
+                ];
+                if p.blackout_style.has_slats() {
+                    let tabs = TabBar::new("slat-style")
+                        .segmented()
+                        .w_full()
+                        .selected_index(usize::from(p.slat_perspective))
+                        .children(["垂直", "立体"].map(|label| {
+                            Tab::new()
+                                .label(label)
+                                .flex_1()
+                                .justify_center()
+                                .disabled(self.busy)
+                        }))
+                        .on_click(cx.listener(|this, index: &usize, window, cx| {
+                            let mut profile = Self::profile(&this.draft());
+                            if profile.slat_perspective != (*index == 1) {
+                                profile.slat_perspective = *index == 1;
+                                this.custom(profile, window, cx);
+                            }
+                        }));
+                    rows.push(row(
+                        "叶片风格",
+                        None,
+                        div().id("slat-tabs").w(width).flex_shrink_0().child(tabs),
+                        false,
+                    ));
+                    rows.push(number(Field::SlatCount));
+                    rows.push(number(Field::SlatClose));
+                    rows.push(number(Field::SlatBrightness));
+                }
+                rows.extend([
                     toggle(
                         "active",
-                        "显示活跃应用窗口",
+                        "显示活跃应用",
                         draft.show_active_window,
                         |this, v, _, cx| {
                             this.edits.active =
@@ -638,49 +710,7 @@ impl Settings {
                         .when(draft.show_whitelisted_apps, |e| {
                             e.child(self.whitelist(&draft.app_whitelist, cx))
                         }),
-                    row(
-                        "熄屏样式",
-                        None,
-                        div().w(width).flex_shrink_0().child(
-                            Select::new(&self.blackout_style)
-                                .id("blackout-style")
-                                .accessibility_label("熄屏样式")
-                                .w_full()
-                                .disabled(self.busy),
-                        ),
-                        false,
-                    ),
-                ];
-                if p.blackout_style.has_slats() {
-                    let tabs = TabBar::new("slat-style")
-                        .segmented()
-                        .w_full()
-                        .selected_index(usize::from(p.slat_perspective))
-                        .children(["风格 1", "风格 2"].map(|label| {
-                            Tab::new()
-                                .label(label)
-                                .flex_1()
-                                .justify_center()
-                                .disabled(self.busy)
-                        }))
-                        .on_click(cx.listener(|this, index: &usize, window, cx| {
-                            let mut profile = Self::profile(&this.draft());
-                            if profile.slat_perspective != (*index == 1) {
-                                profile.slat_perspective = *index == 1;
-                                this.custom(profile, window, cx);
-                            }
-                        }));
-                    rows.push(row(
-                        "叶片风格",
-                        None,
-                        div().id("slat-tabs").w(width).flex_shrink_0().child(tabs),
-                        false,
-                    ));
-                    rows.push(number(Field::SlatCount));
-                    rows.push(number(Field::SlatClose));
-                    rows.push(number(Field::SlatBrightness));
-                }
-                rows.push(number(Field::Uncover));
+                ]);
                 section(IconName::Moon, "空闲熄屏", rows, cx)
             })
             .child(section(
@@ -736,7 +766,8 @@ impl Render for Settings {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_window_pick))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"
-                    && (this.window_pick.take().is_some()
+                    && (this.blackout_preview.take().is_some()
+                        || this.window_pick.take().is_some()
                         || (!this.busy && this.preset_edit.take().is_some()))
                 {
                     this.changed(cx);

@@ -7,7 +7,7 @@ mod view;
 
 use crate::{
     config::{AppSettings, BlackoutStyle, Mode, Preset, Profile, ThemeMode},
-    engine::{Engine, Snapshot},
+    engine::{Engine, PreviewRequest, Snapshot},
     native::{self, Monitor},
     tray::{Event, Operation, MODES},
 };
@@ -98,6 +98,12 @@ pub fn preview(cx: &mut App) {
         }
         let mut startup = false;
         while let Ok(event) = rx.recv().await {
+            if let Event::PreviewBlackout(request) = event {
+                let _ = request
+                    .errors
+                    .try_send("独立界面预览不会操作真实显示器".into());
+                continue;
+            }
             let Event::Run(op, Some(reply)) = event else {
                 continue;
             };
@@ -343,6 +349,7 @@ struct Settings {
     preset_edit: Option<PresetEdit>,
     preset_name: Entity<InputState>,
     blackout_style: Picker<BlackoutStyle>,
+    blackout_preview: Option<Task<()>>,
     processes: Entity<SelectState<ProcessChoices>>,
     window_pick: Option<(native::picker::WindowPicker, Task<()>)>,
     loading_processes: bool,
@@ -492,6 +499,7 @@ impl Settings {
             preset_edit: None,
             preset_name,
             blackout_style,
+            blackout_preview: None,
             processes,
             window_pick: None,
             loading_processes: false,
@@ -858,6 +866,60 @@ impl Settings {
             }
         }
     }
+    fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blackout_preview.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.busy || self.window_pick.is_some() {
+            return;
+        }
+        self.capture_number_edits(cx);
+        for field in [
+            Field::SlatCount,
+            Field::SlatClose,
+            Field::SlatBrightness,
+            Field::Uncover,
+        ] {
+            if !self.commit_number(&FIELDS[field as usize], window, cx) {
+                self.numbers[field as usize]
+                    .input
+                    .update(cx, |s, cx| s.focus(window, cx));
+                return;
+            }
+        }
+        let draft = self.draft();
+        let (errors, result) = async_channel::bounded(1);
+        let request = PreviewRequest {
+            targets: draft.targets().map(str::to_owned).collect(),
+            profile: Self::profile(&draft),
+            policy: native::WindowPolicy::new(&draft),
+            errors,
+        };
+        if self
+            .sender
+            .try_send(Event::PreviewBlackout(request))
+            .is_err()
+        {
+            self.error = Some("调光核心未响应".into());
+            cx.notify();
+            return;
+        }
+        // The task owns the cancellation channel. Closing settings, pressing
+        // Escape or pressing Stop drops it without blocking the UI thread.
+        self.blackout_preview = Some(cx.spawn(async move |this, cx| {
+            let error = result.recv().await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.blackout_preview = None;
+                if let Some(error) = error {
+                    this.error = Some(error);
+                }
+                cx.notify();
+            });
+        }));
+        self.changed(cx);
+    }
+
     fn apply(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.window_pick.is_some() || window.has_active_dialog(cx) {
             return;
