@@ -497,8 +497,21 @@ fn one_second_wait_and_leave_switch_apply_without_hardware_dimming(cx: &mut Test
         assert_eq!(toggle.checked(), Some(false));
         assert!(window.find("idle").bounds().bottom() < toggle.bounds().top());
         assert!(toggle.bounds().bottom() < window.find("uncover").bounds().top());
+        assert!(window.find_all("blackout-leave-delay").is_empty());
         window.click("blackout-on-leave", cx);
         assert_eq!(window.find("blackout-on-leave").checked(), Some(true));
+        let delay = window.find("blackout-leave-delay");
+        assert_eq!(delay.value(), Some("0.0"));
+        assert!(window.find("blackout-on-leave").bounds().bottom() < delay.bounds().top());
+        assert!(delay.bounds().bottom() < window.find("uncover").bounds().top());
+        window.click("blackout-leave-delay", cx);
+        window.press("ctrl-a", cx);
+        window.input("2.3", cx);
+        window.press("enter", cx);
+        window.click("blackout-on-leave", cx);
+        assert!(window.find_all("blackout-leave-delay").is_empty());
+        window.click("blackout-on-leave", cx);
+        assert_eq!(window.find("blackout-leave-delay").value(), Some("2.3"));
         window.click("idle", cx);
         window.press("ctrl-a", cx);
         window.input("1", cx);
@@ -514,6 +527,7 @@ fn one_second_wait_and_leave_switch_apply_without_hardware_dimming(cx: &mut Test
     let profile = settings.get_effective_profile();
     assert_eq!(profile.idle_blackout_milliseconds, 1000);
     assert!(profile.blackout_on_leave);
+    assert_eq!(profile.blackout_leave_delay_milliseconds, 2300);
 }
 
 #[gpui_kit::test]

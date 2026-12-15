@@ -615,11 +615,27 @@ impl Settings {
                         "失焦生效",
                         p.blackout_on_leave,
                         |this, enabled, window, cx| {
+                            if !enabled {
+                                // The input's blur event may still be queued when the row disappears.
+                                this.capture_number_edits(cx);
+                                if !this.commit_number(
+                                    &FIELDS[Field::BlackoutLeaveDelay as usize],
+                                    window,
+                                    cx,
+                                ) {
+                                    return;
+                                }
+                            }
                             let mut profile = Self::profile(&this.draft());
                             profile.blackout_on_leave = enabled;
                             this.custom(profile, window, cx);
                         },
                     ),
+                ];
+                if p.blackout_on_leave {
+                    rows.push(number(Field::BlackoutLeaveDelay));
+                }
+                rows.extend([
                     number(Field::Uncover),
                     row(
                         "熄屏样式",
@@ -661,7 +677,7 @@ impl Settings {
                             ),
                         false,
                     ),
-                ];
+                ]);
                 if p.blackout_style.has_slats() {
                     let tabs = TabBar::new("slat-style")
                         .segmented()

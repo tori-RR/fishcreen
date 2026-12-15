@@ -38,6 +38,7 @@ pub const MIN_SLATS: u32 = 10;
 pub const MAX_SLATS: u32 = 50;
 pub const MIN_CLOSE_MS: u32 = 500;
 pub const MAX_CLOSE_MS: u32 = 10_000;
+pub const MAX_BLACKOUT_LEAVE_DELAY_MS: u32 = 10_000;
 
 impl BlackoutStyle {
     pub fn has_slats(self) -> bool {
@@ -54,6 +55,7 @@ pub struct Profile {
     pub leave_delay_milliseconds: u32,
     pub idle_blackout_milliseconds: u32,
     pub blackout_on_leave: bool,
+    pub blackout_leave_delay_milliseconds: u32,
     pub blackout_recovery_milliseconds: u32,
     pub brightness_recovery_milliseconds: u32,
     pub brightness_recovery_frames: u32,
@@ -80,6 +82,7 @@ impl Profile {
             leave_delay_milliseconds: 1500,
             idle_blackout_milliseconds: 30_000,
             blackout_on_leave: false,
+            blackout_leave_delay_milliseconds: 0,
             blackout_recovery_milliseconds: 500,
             brightness_recovery_milliseconds: 500,
             brightness_recovery_frames: 5,
@@ -105,6 +108,9 @@ impl Profile {
     pub fn normalize(&mut self) {
         self.leave_delay_milliseconds = self.leave_delay_milliseconds.clamp(500, 10_000);
         self.idle_blackout_milliseconds = self.idle_blackout_milliseconds.clamp(1000, 300_000);
+        self.blackout_leave_delay_milliseconds = self
+            .blackout_leave_delay_milliseconds
+            .min(MAX_BLACKOUT_LEAVE_DELAY_MS);
         self.blackout_recovery_milliseconds = self.blackout_recovery_milliseconds.clamp(100, 5000);
         if matches!(
             self.blackout_style,
@@ -345,6 +351,10 @@ fn parse_settings(text: &str) -> AppSettings {
         p.blackout_on_leave = value;
     }
     number!(
+        blackout_leave_delay_milliseconds,
+        "CustomBlackoutLeaveDelayMilliseconds"
+    );
+    number!(
         blackout_recovery_milliseconds,
         "CustomBlackoutRecoveryMilliseconds"
     );
@@ -441,6 +451,7 @@ fn settings_text(settings: &AppSettings) -> String {
             "ShowWhitelistedApps={}\r\nAppWhitelist={}\r\n",
             "CustomLeaveDelayMilliseconds={}\r\nCustomIdleBlackoutMilliseconds={}\r\n",
             "CustomBlackoutOnLeave={}\r\n",
+            "CustomBlackoutLeaveDelayMilliseconds={}\r\n",
             "CustomBlackoutRecoveryMilliseconds={}\r\nCustomBrightnessRecoveryMilliseconds={}\r\n",
             "CustomBrightnessRecoveryFrames={}\r\nCustomBrightnessFadeDurationMilliseconds={}\r\n",
             "CustomBrightnessFadeEnabled={}\r\nCustomBlackoutFadeEnabled={}\r\n",
@@ -464,6 +475,7 @@ fn settings_text(settings: &AppSettings) -> String {
         p.leave_delay_milliseconds,
         p.idle_blackout_milliseconds,
         p.blackout_on_leave,
+        p.blackout_leave_delay_milliseconds,
         p.blackout_recovery_milliseconds,
         p.brightness_recovery_milliseconds,
         p.brightness_recovery_frames,
@@ -589,6 +601,8 @@ mod tests {
         );
         assert_eq!(settings.custom_profile.idle_blackout_milliseconds, 1000);
         assert!(settings.custom_profile.blackout_on_leave);
+        assert_eq!(settings.custom_profile.blackout_leave_delay_milliseconds, 0);
+        settings.custom_profile.blackout_leave_delay_milliseconds = 2300;
         settings.presets.push(Preset {
             id: 1,
             name: "离屏".into(),
@@ -597,6 +611,13 @@ mod tests {
         });
         settings.selected_preset = Some(1);
         assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        for (input, expected) in [(-1, 0), (10_001, 10_000)] {
+            let parsed = parse_settings(&format!("CustomBlackoutLeaveDelayMilliseconds={input}\n"));
+            assert_eq!(
+                parsed.custom_profile.blackout_leave_delay_milliseconds,
+                expected
+            );
+        }
     }
 
     #[test]

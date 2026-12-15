@@ -863,13 +863,14 @@ impl Controller {
         // Decide once per sample. Movement on another screen must not
         // reverse and restart an in-progress leave animation.
         if actions.blackout {
-            let started =
-                if self.settings.mode == Mode::Movie || (!inside && profile.blackout_on_leave) {
-                    now
-                } else {
-                    self.last_movement
-                        + Duration::from_millis(profile.idle_blackout_milliseconds.into())
-                };
+            let started = if self.settings.mode == Mode::Movie {
+                now
+            } else if let Some(left) = self.outside_since.filter(|_| profile.blackout_on_leave) {
+                left + Duration::from_millis(profile.blackout_leave_delay_milliseconds.into())
+            } else {
+                self.last_movement
+                    + Duration::from_millis(profile.idle_blackout_milliseconds.into())
+            };
             self.overlay_animation
                 .set_target(1.0, profile.close_duration(), started);
         } else {
@@ -1134,7 +1135,11 @@ fn cursor_actions(
     let blackout = match settings.mode {
         Mode::Off => false,
         Mode::Movie => away,
-        Mode::Daily | Mode::Custom => idle || (!inside && profile.blackout_on_leave),
+        // Outside the screen, a shorter idle timeout must not cut the leave delay short.
+        Mode::Daily | Mode::Custom if !inside && profile.blackout_on_leave => {
+            outside_ms >= u64::from(profile.blackout_leave_delay_milliseconds)
+        }
+        Mode::Daily | Mode::Custom => idle,
     };
     let brightness = if !settings.hardware_dimming_enabled || settings.mode == Mode::Off {
         None
@@ -1975,6 +1980,56 @@ mod tests {
         assert!(panel.overlay_animation.next_deadline().is_none());
         panel.check_cursor(at(3300), &Ok((-10, 25)), false);
         assert_eq!(panel.overlay_animation.tick(at(4300)), Some(0.5));
+    }
+
+    #[test]
+    fn leave_delay_restarts_after_return_and_ignores_shorter_idle_timeout() {
+        let settings = AppSettings {
+            target_stable_id: PANEL_A.into(),
+            mode: Mode::Custom,
+            hardware_dimming_enabled: false,
+            custom_profile: Profile {
+                blackout_on_leave: true,
+                blackout_leave_delay_milliseconds: 2300,
+                idle_blackout_milliseconds: 1000,
+                blackout_style: crate::config::BlackoutStyle::Instant,
+                ..Profile::daily()
+            },
+            ..Default::default()
+        };
+        let mut panel = Controller::new(&settings, PANEL_A.into(), 0).unwrap();
+        panel.update_monitor(&[Monitor {
+            stable_id: PANEL_A.into(),
+            name: "Test".into(),
+            gdi_name: "DISPLAY1".into(),
+            primary: false,
+            bounds: Rect {
+                left: -100,
+                top: 0,
+                right: 0,
+                bottom: 100,
+            },
+            ddc_brightness: Some(false),
+        }]);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, x) in [
+            (0, -5),
+            (100, 5),
+            (1100, 5),
+            (2200, -5),
+            (2300, 5),
+            (2400, 10),
+            (4599, 20),
+        ] {
+            panel.check_cursor(at(ms), &Ok((x, 50)), false);
+            assert!(
+                panel.overlay_animation.next_deadline().is_none(),
+                "at {ms} ms"
+            );
+        }
+        panel.check_cursor(at(4600), &Ok((25, 50)), false);
+        assert_eq!(panel.overlay_animation.tick(at(4600)), Some(1.0));
     }
 
     #[test]

@@ -1,4 +1,6 @@
-use crate::config::{Profile, MAX_CLOSE_MS, MAX_SLATS, MIN_CLOSE_MS, MIN_SLATS};
+use crate::config::{
+    Profile, MAX_BLACKOUT_LEAVE_DELAY_MS, MAX_CLOSE_MS, MAX_SLATS, MIN_CLOSE_MS, MIN_SLATS,
+};
 
 /// Slider ticks use integers, including for tenths of a second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +12,7 @@ pub(super) enum Field {
     Restore,
     RestoreFrames,
     Idle,
+    BlackoutLeaveDelay,
     Uncover,
     SlatCount,
     SlatClose,
@@ -26,7 +29,7 @@ pub(super) struct Spec {
 }
 
 use Field::*;
-pub(super) const FIELDS: [Spec; 11] = [
+pub(super) const FIELDS: [Spec; 12] = [
     Spec {
         field: Leave,
         id: "leave",
@@ -84,6 +87,14 @@ pub(super) const FIELDS: [Spec; 11] = [
         unit: "秒",
     },
     Spec {
+        field: BlackoutLeaveDelay,
+        id: "blackout-leave-delay",
+        label: "失焦延迟时间",
+        min: 0,
+        max: MAX_BLACKOUT_LEAVE_DELAY_MS / 100,
+        unit: "秒",
+    },
+    Spec {
         field: Uncover,
         id: "uncover",
         label: "恢复时间",
@@ -121,6 +132,7 @@ impl Spec {
     pub fn enabled(&self, p: &Profile, hardware_dimming: bool) -> bool {
         match self.field {
             Idle | Uncover => true,
+            BlackoutLeaveDelay => p.blackout_on_leave,
             SlatCount | SlatClose | SlatBrightness => p.blackout_style.has_slats(),
             _ if !hardware_dimming => false,
             Fade => p.brightness_fade_enabled,
@@ -164,6 +176,7 @@ impl Spec {
             Restore => (p.brightness_recovery_milliseconds + 50) / 100,
             RestoreFrames => p.brightness_recovery_frames,
             Idle => (p.idle_blackout_milliseconds + 500) / 1000,
+            BlackoutLeaveDelay => (p.blackout_leave_delay_milliseconds + 50) / 100,
             Uncover => (p.blackout_recovery_milliseconds + 50) / 100,
             SlatCount => p.slat_count,
             SlatClose => (p.slat_close_milliseconds + 50) / 100,
@@ -180,6 +193,7 @@ impl Spec {
             Restore => p.brightness_recovery_milliseconds = value * 100,
             RestoreFrames => p.brightness_recovery_frames = value,
             Idle => p.idle_blackout_milliseconds = value * 1000,
+            BlackoutLeaveDelay => p.blackout_leave_delay_milliseconds = value * 100,
             Uncover => p.blackout_recovery_milliseconds = value * 100,
             SlatCount => p.slat_count = value,
             SlatClose => p.slat_close_milliseconds = value * 100,
