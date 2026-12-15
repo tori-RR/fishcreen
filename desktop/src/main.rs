@@ -14,7 +14,7 @@ use engine::Engine;
 use gpui_kit::QuitMode;
 
 // The default GPUI Kit bundle contains the component icons only.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Crosshair, Cpu]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Crosshair, Cpu, PencilLine, Check, X]);
 struct AppAssets;
 impl gpui_kit::AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {

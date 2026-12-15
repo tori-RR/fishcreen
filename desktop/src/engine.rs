@@ -48,7 +48,7 @@ enum Command {
     Apply(AppSettings, Sender<Result<(), String>>),
     Restore(Sender<Result<(), String>>),
     ConfirmRecovery(String, Sender<Result<(), String>>),
-    Refresh,
+    Refresh(bool),
     Shutdown(Sender<()>),
 }
 
@@ -160,6 +160,7 @@ impl Engine {
     pub fn set_mode(&self, mode: Mode) -> Result<(), String> {
         let mut settings = self.snapshot().settings;
         settings.mode = mode;
+        settings.selected_preset = None;
         self.apply_settings(settings)
     }
 
@@ -190,8 +191,8 @@ impl Engine {
             .map_err(|_| "确认恢复尚未完成，恢复记录已保留，请稍后检查状态".to_string())?
     }
 
-    pub fn refresh_monitors(&self) {
-        let _ = self.commands.send(Command::Refresh);
+    pub fn refresh_monitors(&self, probe_ddc: bool) {
+        let _ = self.commands.send(Command::Refresh(probe_ddc));
     }
 
     pub fn shutdown(&self) {
@@ -292,6 +293,27 @@ impl Runtime {
 
     fn apply(&mut self, mut settings: AppSettings) -> Result<(), String> {
         settings.normalize();
+        // Library edits do not interrupt dimming or reset idle timers.
+        let mut previous = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings
+            .clone();
+        if previous.presets != settings.presets {
+            previous.replace_presets(settings.presets.clone());
+            if previous == settings {
+                config::save(&settings)?;
+                for panel in &mut self.panels {
+                    panel.settings.clone_from(&settings);
+                }
+                self.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settings = settings;
+                return Ok(());
+            }
+        }
         let added = self.prepare(&settings)?;
         config::save(&settings)?;
         for panel in &mut self.panels {
@@ -315,22 +337,14 @@ impl Runtime {
         Ok(())
     }
 
-    fn refresh_monitors(&mut self, settings_opened: bool) {
+    fn refresh_monitors(&mut self, probe_ddc: bool) {
         let delay = match native::enumerate_monitors() {
             Ok(mut monitors) => {
-                let enabled = self
-                    .shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .settings
-                    .hardware_dimming_enabled;
-                self.probes
-                    .refresh(&mut monitors, enabled, settings_opened, |id| {
-                        self.panels.iter().any(|panel| {
-                            panel.id.eq_ignore_ascii_case(id)
-                                && (panel.operation_pending || panel.may_need_restore)
-                        })
-                    });
+                self.probes.refresh(&mut monitors, probe_ddc, |id| {
+                    self.panels
+                        .iter()
+                        .any(|panel| panel.id.eq_ignore_ascii_case(id) && panel.operation_pending)
+                });
                 for panel in &mut self.panels {
                     panel.update_monitor(&monitors);
                 }
@@ -408,6 +422,7 @@ impl Runtime {
     }
 
     fn run(mut self, commands: Receiver<Command>) {
+        self.refresh_monitors(true);
         let mut shutdown_reply = None;
         loop {
             let mut ddc_changed = self.probes.poll();
@@ -492,7 +507,7 @@ impl Runtime {
                         let _ = reply.send(Err("没有待确认的旧亮度恢复记录".into()));
                     }
                 }
-                Ok(Command::Refresh) => self.refresh_monitors(true),
+                Ok(Command::Refresh(probe_ddc)) => self.refresh_monitors(probe_ddc),
                 Ok(Command::Shutdown(reply)) => {
                     shutdown_reply = Some(reply);
                     break;
@@ -619,7 +634,7 @@ impl Controller {
     fn poll_events(&mut self, next_monitor_refresh: &mut Instant) {
         while let Ok(feedback) = self.feedback.try_recv() {
             self.receive_feedback(feedback);
-            if !self.may_need_restore
+            if !self.operation_pending
                 && self
                     .monitor
                     .as_ref()

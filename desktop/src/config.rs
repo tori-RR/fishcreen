@@ -106,11 +106,21 @@ impl Profile {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Preset {
+    pub id: u64,
+    pub name: String,
+    pub mode: Mode,
+    pub profile: Profile,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub target_stable_id: String,
     pub additional_targets: Vec<String>,
     pub mode: Mode,
+    pub presets: Vec<Preset>,
+    pub selected_preset: Option<u64>,
     pub theme_mode: ThemeMode,
     pub hardware_dimming_enabled: bool,
     pub show_active_window: bool,
@@ -127,6 +137,8 @@ impl Default for AppSettings {
             target_stable_id: "DELA0E7".into(),
             additional_targets: Vec::new(),
             mode: Mode::Daily,
+            presets: Vec::new(),
+            selected_preset: None,
             theme_mode: ThemeMode::Dark,
             hardware_dimming_enabled: true,
             show_active_window: false,
@@ -161,12 +173,44 @@ impl AppSettings {
         self.app_whitelist
             .retain(|path| Path::new(path).is_absolute() && seen.insert(path.to_lowercase()));
         self.custom_profile.normalize();
+        let mut ids = std::collections::HashSet::new();
+        self.presets.retain_mut(|preset| {
+            preset.profile.normalize();
+            preset.name = preset.name.trim().to_owned();
+            !preset.name.is_empty() && ids.insert(preset.id)
+        });
+        if self.active_preset().is_none() {
+            self.selected_preset = None;
+        }
+    }
+
+    pub fn active_preset(&self) -> Option<&Preset> {
+        let id = self.selected_preset?;
+        self.presets
+            .iter()
+            .find(|p| p.id == id && p.mode == self.mode)
+    }
+
+    pub fn replace_presets(&mut self, presets: Vec<Preset>) {
+        if let Some(active) = self.active_preset() {
+            if !presets.iter().any(|p| p.id == active.id) {
+                // Removing a saved name must not change the running behavior.
+                if self.mode == Mode::Custom {
+                    self.custom_profile = active.profile.clone();
+                }
+                self.selected_preset = None;
+            }
+        }
+        self.presets = presets;
     }
 
     pub fn get_effective_profile(&self) -> Profile {
         match self.mode {
             Mode::Movie => Profile::movie(),
-            Mode::Custom => self.custom_profile.clone(),
+            Mode::Custom => self
+                .active_preset()
+                .map_or(&self.custom_profile, |p| &p.profile)
+                .clone(),
             Mode::Daily | Mode::Off => Profile::daily(),
         }
     }
@@ -225,6 +269,10 @@ fn parse_settings(text: &str) -> AppSettings {
     if let Some(mode) = get(&["Mode"]).and_then(parse_mode) {
         settings.mode = mode;
     }
+    if let Some(value) = get(&["Presets"]) {
+        settings.presets = serde_json::from_str(value).unwrap_or_default();
+    }
+    settings.selected_preset = get(&["SelectedPreset"]).and_then(|value| value.parse().ok());
     if let Some(theme) = get(&["ThemeMode"]) {
         settings.theme_mode = match theme.to_ascii_lowercase().as_str() {
             "light" => ThemeMode::Light,
@@ -348,6 +396,7 @@ fn settings_text(settings: &AppSettings) -> String {
     format!(
         concat!(
             "TargetStableId={}\r\nAdditionalTargets={}\r\nMode={:?}\r\nThemeMode={:?}\r\n",
+            "Presets={}\r\nSelectedPreset={}\r\n",
             "HardwareDimmingEnabled={}\r\nShowActiveWindow={}\r\n",
             "ShowWhitelistedApps={}\r\nAppWhitelist={}\r\n",
             "CustomLeaveDelayMilliseconds={}\r\nCustomIdleBlackoutMilliseconds={}\r\n",
@@ -361,6 +410,11 @@ fn settings_text(settings: &AppSettings) -> String {
         serde_json::to_string(&settings.additional_targets).expect("screen IDs are serializable"),
         settings.mode,
         settings.theme_mode,
+        serde_json::to_string(&settings.presets).expect("presets are serializable"),
+        settings
+            .selected_preset
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
         settings.hardware_dimming_enabled,
         settings.show_active_window,
         settings.show_whitelisted_apps,
@@ -449,6 +503,35 @@ pub fn log_error(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_round_trip_rename_and_delete_preserve_running_profile() {
+        let mut settings = AppSettings {
+            mode: Mode::Custom,
+            selected_preset: Some(4),
+            presets: vec![Preset {
+                id: 4,
+                name: "阅读 = 夜间".into(),
+                mode: Mode::Custom,
+                profile: Profile {
+                    slat_count: 31,
+                    ..Profile::daily()
+                },
+            }],
+            ..AppSettings::default()
+        };
+        assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        let mut renamed = settings.presets.clone();
+        renamed[0].name = "工作".into();
+        settings.replace_presets(renamed);
+        assert_eq!(settings.active_preset().unwrap().name, "工作");
+        assert_eq!(settings.get_effective_profile().slat_count, 31);
+        assert_ne!(settings.custom_profile.slat_count, 31);
+        settings.replace_presets(vec![]);
+        assert_eq!(settings.selected_preset, None);
+        assert_eq!(settings.get_effective_profile().slat_count, 31);
+        assert_eq!(parse_settings(&settings_text(&settings)), settings);
+    }
 
     #[test]
     fn old_blinds_keep_sixteen_slats_and_custom_counts_round_trip() {

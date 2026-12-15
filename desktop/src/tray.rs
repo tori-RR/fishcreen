@@ -22,6 +22,7 @@ pub const MODES: [(Mode, &str, &str); 4] = [
 pub enum Event {
     Open,
     Refresh,
+    ProbeDdc,
     SystemAppearanceChanged,
     PreviewTheme(Option<ThemeMode>),
     Exit,
@@ -30,6 +31,7 @@ pub enum Event {
 
 pub enum Operation {
     Apply(Edits),
+    Presets(Vec<config::Preset>),
     Restore,
     Confirm { target: String, model: String },
     Mode(Mode),
@@ -42,6 +44,11 @@ impl Operation {
             Self::Apply(edits) => {
                 let settings = edits.merge(engine.snapshot().settings);
                 crate::apply_settings(engine, settings, edits.startup)
+            }
+            Self::Presets(presets) => {
+                let mut settings = engine.snapshot().settings;
+                settings.replace_presets(presets);
+                engine.apply_settings(settings)
             }
             Self::Confirm { target, model } => {
                 let latest = engine.snapshot();
@@ -179,6 +186,7 @@ pub fn start(
                         }));
                     }
                 }
+                Event::ProbeDdc => engine.refresh_monitors(true),
                 Event::PreviewTheme(value) => preview = value,
                 Event::Refresh | Event::SystemAppearanceChanged => {}
             }

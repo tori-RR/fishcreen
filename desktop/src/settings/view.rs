@@ -15,17 +15,26 @@ use gpui_kit::{
 impl RenderOnce for ScreenChoice {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let color = if self.ddc == Some(true) {
-            cx.theme().success
+            rgb(0xffffff)
         } else {
-            cx.theme().muted_foreground
+            rgb(0x555555)
         };
         h_flex()
             .min_w_0()
             .gap_2()
             .child(
-                Icon::new(gpui_kit::assets::IconName::Cpu)
-                    .small()
-                    .text_color(color),
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .when(!cx.theme().is_dark() && self.ddc == Some(true), |e| {
+                        e.bg(rgb(0x565656))
+                    })
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Cpu)
+                            .small()
+                            .text_color(color),
+                    ),
             )
             .child(div().min_w_0().truncate().child(self.label))
     }
@@ -156,7 +165,9 @@ impl Settings {
             )
     }
 
-    fn screens(&self, draft: &AppSettings, width: Rems, cx: &Context<Self>) -> Div {
+    fn screens(&self, draft: &AppSettings, compact: bool, cx: &Context<Self>) -> Div {
+        // 264 px for the selector (1.5 × 176) plus two 32 px actions and gaps.
+        let width = if compact { rems(14.25) } else { rems(21.5) };
         let mut rows = Vec::new();
         for (index, (id, (state, _))) in draft.targets().zip(&self.screens).enumerate() {
             let monitor = self
@@ -218,6 +229,24 @@ impl Settings {
                     .flex_shrink_0()
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(select))
+                    .when(index == 0, |e| {
+                        e.child(
+                            Button::new("refresh-ddc")
+                                .icon(IconName::RotateCw)
+                                .accessibility_label("刷新屏幕并检测 DDC")
+                                .tooltip("刷新屏幕并检测 DDC")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.changed(cx);
+                                    if this.sender.try_send(Event::ProbeDdc).is_ok() {
+                                        this.feedback = Some("已请求检测 DDC");
+                                    } else {
+                                        this.error = Some("调光核心未响应".into());
+                                    }
+                                })),
+                        )
+                    })
+                    .when(index != 0, |e| e.child(div().w_8().flex_shrink_0()))
                     .child(action),
                 false,
             ));
@@ -243,16 +272,46 @@ impl Settings {
                 true,
             ));
         }
+        let naming = self.preset_edit.is_some();
+        let field = if naming {
+            Input::new(&self.preset_name)
+                .id("preset-name")
+                .aria_label("预设名称")
+                .w_full()
+                .disabled(self.busy)
+                .into_any_element()
+        } else {
+            Select::new(&self.mode)
+                .id("mode")
+                .accessibility_label("运行模式")
+                .w_full()
+                .disabled(self.busy)
+                .into_any_element()
+        };
+        let action = if naming {
+            Button::new("save-preset")
+                .icon(gpui_kit::assets::IconName::Check)
+                .accessibility_label("保存预设")
+                .tooltip("保存预设 · Enter")
+                .on_click(cx.listener(|this, _, window, cx| this.save_preset(window, cx)))
+        } else {
+            Button::new("add-preset")
+                .icon(IconName::Plus)
+                .accessibility_label("添加预设")
+                .tooltip("将当前模式保存为预设")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.edit_preset(PresetEdit::Create, window, cx)
+                }))
+        };
         rows.push(row(
             "运行模式",
             None,
-            div().w(width).flex_shrink_0().child(
-                Select::new(&self.mode)
-                    .id("mode")
-                    .accessibility_label("运行模式")
-                    .w_full()
-                    .disabled(self.busy),
-            ),
+            h_flex()
+                .w(if compact { width } else { rems(16.) })
+                .flex_shrink_0()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(field))
+                .child(action.disabled(self.busy)),
             false,
         ));
         section(IconName::PanelRight, "屏幕与模式", rows, cx)
@@ -308,7 +367,7 @@ impl Settings {
                             .label("应用")
                             .tooltip("应用并保持窗口打开  Ctrl+S")
                             .w(w)
-                            .disabled(self.busy || !dirty)
+                            .disabled(self.busy || !dirty || self.preset_edit.is_some())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.apply(false, window, cx)),
                             ),
@@ -318,7 +377,7 @@ impl Settings {
                             .primary()
                             .label("保存")
                             .w(w)
-                            .disabled(self.busy)
+                            .disabled(self.busy || self.preset_edit.is_some())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.apply(true, window, cx)),
                             ),
@@ -468,7 +527,7 @@ impl Settings {
         v_flex()
             .gap_6()
             .pb_5()
-            .child(self.screens(&draft, width, cx))
+            .child(self.screens(&draft, compact, cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -563,7 +622,7 @@ impl Settings {
                     v_flex()
                         .child(toggle(
                             "whitelist-enabled",
-                            "显示白名单应用窗口",
+                            "显示指定应用",
                             draft.show_whitelisted_apps,
                             |this, enabled, window, cx| {
                                 this.edits.show_whitelisted_apps = (enabled
@@ -649,7 +708,11 @@ impl Render for Settings {
             .capture_any_mouse_up(cx.listener(Self::finish_window_pick))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_window_pick))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.window_pick.take().is_some() {
+                if event.keystroke.key == "escape"
+                    && (this.window_pick.take().is_some()
+                        || (!this.busy && this.preset_edit.take().is_some()))
+                {
+                    this.changed(cx);
                     cx.stop_propagation();
                     cx.notify();
                 }

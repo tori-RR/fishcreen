@@ -1,10 +1,12 @@
 mod fields;
+mod presets;
+use presets::{ModeChoice, PresetEdit};
 mod scroll;
 pub(crate) mod theme;
 mod view;
 
 use crate::{
-    config::{AppSettings, BlackoutStyle, Mode, Profile, ThemeMode},
+    config::{AppSettings, BlackoutStyle, Mode, Preset, Profile, ThemeMode},
     engine::{Engine, Snapshot},
     native::{self, Monitor},
     tray::{Event, Operation, MODES},
@@ -103,6 +105,9 @@ pub fn preview(cx: &mut App) {
                 snapshot.settings = edits.merge(snapshot.settings);
                 startup = edits.startup.unwrap_or(startup);
                 Ok((snapshot.clone(), startup))
+            } else if let Operation::Presets(presets) = op {
+                snapshot.settings.replace_presets(presets);
+                Ok((snapshot.clone(), startup))
             } else {
                 Err("预览模式不会操作真实显示器".into())
             };
@@ -122,7 +127,7 @@ pub async fn show(
             .update(cx, |_, window, _| window.activate_window())
             .map_err(|e| e.to_string());
     }
-    engine.refresh_monitors();
+    engine.refresh_monitors(false);
     let opening = cx.update(|cx| {
         gpui_kit::open_window(options(cx), cx, move |window, cx| {
             window.set_window_title("fishcreen 设置");
@@ -171,6 +176,7 @@ pub async fn show(
 pub struct Edits {
     targets: Option<Vec<String>>,
     mode: Option<Mode>,
+    selected_preset: Option<u64>,
     profile: Option<Profile>,
     hardware_dimming: Option<bool>,
     active: Option<bool>,
@@ -187,6 +193,7 @@ impl Edits {
         }
         if let Some(mode) = self.mode {
             base.mode = mode;
+            base.selected_preset = self.selected_preset;
         }
         if let Some(profile) = &self.profile {
             base.custom_profile.clone_from(profile);
@@ -331,7 +338,10 @@ struct Settings {
     edits: Edits,
     screens: Vec<(Entity<SelectState<Vec<ScreenChoice>>>, Subscription)>,
     advanced: bool,
-    mode: Picker<Mode>,
+    mode: Entity<SelectState<Vec<ModeChoice>>>,
+    mode_subscription: Subscription,
+    preset_edit: Option<PresetEdit>,
+    preset_name: Entity<InputState>,
     blackout_style: Picker<BlackoutStyle>,
     processes: Entity<SelectState<ProcessChoices>>,
     window_pick: Option<(native::picker::WindowPicker, Task<()>)>,
@@ -366,14 +376,8 @@ impl Settings {
     ) -> Self {
         let settings = &snapshot.settings;
         theme::apply(settings.theme_mode, window, cx);
-        let mode = picker(
-            MODES
-                .map(|(value, _, name)| Choice(value, name.into()))
-                .to_vec(),
-            &settings.mode,
-            window,
-            cx,
-        );
+        let (mode, mode_subscription) = Self::mode_picker(settings, window, cx);
+        let preset_name = cx.new(|cx| InputState::new(window, cx));
         let profile = Self::profile(settings);
         let blackout_style = picker(
             vec![
@@ -406,13 +410,9 @@ impl Settings {
                     this.add_app(path.clone(), cx);
                 }
             }),
-            cx.subscribe_in(&mode, window, |this, _, event, window, cx| {
-                if let SelectEvent::Confirm(Some(mode)) = event {
-                    this.edits.mode = Some(*mode);
-                    for n in &mut this.numbers {
-                        n.pending = false;
-                    }
-                    this.sync(window, cx);
+            cx.subscribe_in(&preset_name, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_preset(window, cx);
                 }
             }),
             cx.subscribe_in(&blackout_style, window, |this, _, event, window, cx| {
@@ -489,6 +489,9 @@ impl Settings {
             screens: Vec::new(),
             advanced: false,
             mode,
+            mode_subscription,
+            preset_edit: None,
+            preset_name,
             blackout_style,
             processes,
             window_pick: None,
@@ -627,7 +630,7 @@ impl Settings {
     }
     fn profile(settings: &AppSettings) -> Profile {
         match settings.mode {
-            Mode::Off | Mode::Custom => settings.custom_profile.clone(),
+            Mode::Off => settings.custom_profile.clone(),
             _ => settings.get_effective_profile(),
         }
     }
@@ -658,6 +661,18 @@ impl Settings {
         {
             return;
         }
+        let presets_changed = self.snapshot.settings.presets != next.settings.presets;
+        if presets_changed
+            && self
+                .edits
+                .selected_preset
+                .is_some_and(|id| !next.settings.presets.iter().any(|p| p.id == id))
+        {
+            self.edits.selected_preset = None;
+            if previous.mode == Mode::Custom {
+                self.edits.profile = Some(Self::profile(&previous));
+            }
+        }
         self.snapshot = next;
         self.startup = startup;
         if reset {
@@ -667,6 +682,9 @@ impl Settings {
             }
         }
         let draft = self.draft();
+        if presets_changed {
+            (self.mode, self.mode_subscription) = Self::mode_picker(&draft, window, cx);
+        }
         if previous.theme_mode != draft.theme_mode {
             theme::apply(draft.theme_mode, window, cx);
             self.appearance.update(cx, |state, cx| {
@@ -772,9 +790,10 @@ impl Settings {
         self.changed(cx);
     }
     fn sync_controls(&mut self, draft: &AppSettings, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode.read(cx).selected_value() != Some(&draft.mode) {
+        let selection = ModeChoice::selection(draft);
+        if self.mode.read(cx).selected_value() != Some(&selection) {
             self.mode.update(cx, |state, cx| {
-                state.set_selected_value(&draft.mode, window, cx)
+                state.set_selected_value(&selection, window, cx)
             });
         }
         let p = Self::profile(draft);
@@ -801,6 +820,7 @@ impl Settings {
     }
     fn custom(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
         self.edits.mode = Some(Mode::Custom);
+        self.edits.selected_preset = None;
         self.edits.profile = Some(profile);
         self.sync(window, cx);
     }
@@ -841,6 +861,15 @@ impl Settings {
         if self.busy || self.window_pick.is_some() || window.has_active_dialog(cx) {
             return;
         }
+        if self.preset_edit.is_some() {
+            self.save_preset(window, cx);
+            return;
+        }
+        if self.validate_numbers(window, cx) {
+            self.run(Operation::Apply(self.edits.clone()), close, window, cx);
+        }
+    }
+    fn validate_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A keyboard shortcut can arrive before the input's deferred Change event.
         let draft = self.draft();
         let profile = Self::profile(&draft);
@@ -853,17 +882,20 @@ impl Settings {
                 self.numbers[spec.field as usize]
                     .input
                     .update(cx, |state, cx| state.focus(window, cx));
-                return;
+                return false;
             }
         }
-        self.run(Operation::Apply(self.edits.clone()), close, window, cx);
+        true
     }
     fn run(&mut self, op: Operation, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         let reset = matches!(op, Operation::Apply(_));
+        let library = matches!(op, Operation::Presets(_));
         let message = match &op {
+            Operation::Presets(_) if self.preset_edit.is_none() => "预设已删除",
+            Operation::Presets(_) => "预设已保存",
             Operation::Restore => "已请求恢复屏幕",
             Operation::Confirm { .. } => "已恢复原屏幕亮度",
             _ => "设置已保存",
@@ -885,6 +917,14 @@ impl Settings {
                 this.busy = false;
                 match result {
                     Ok((snapshot, startup)) => {
+                        if library {
+                            if let Some(PresetEdit::Create) = this.preset_edit.take() {
+                                if let Some(preset) = snapshot.settings.presets.last() {
+                                    this.edits.mode = Some(preset.mode);
+                                    this.edits.selected_preset = Some(preset.id);
+                                }
+                            }
+                        }
                         this.refresh(snapshot, startup, reset, window, cx);
                         this.feedback = Some(message);
                         if close {

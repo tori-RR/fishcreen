@@ -74,9 +74,15 @@ fn screen_controls_add_swap_and_remove_without_changing_mode(cx: &mut TestAppCon
     let view = view.unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(
-            window.find("add-screen").bounds().left() >= window.find("monitor").bounds().right()
-        );
+        let screen = window.find("monitor").bounds();
+        let refresh = window.find("refresh-ddc").bounds();
+        assert_eq!(screen.size.width, px(264.));
+        assert!(refresh.left() >= screen.right());
+        assert!(window.find("add-screen").bounds().left() >= refresh.right());
+        assert!(rx.is_empty());
+        window.click("refresh-ddc", cx);
+        assert!(matches!(rx.try_recv(), Ok(Event::ProbeDdc)));
+        assert!(!view.read(cx).dirty());
         for _ in 0..3 {
             window.click("add-screen", cx);
         }
@@ -491,6 +497,102 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
             view.read(cx).blackout_style.read(cx).selected_value(),
             Some(&BlackoutStyle::Instant)
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(850.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    let mut saved = sample();
+    let mut accept = |names: &[&str]| {
+        let Event::Run(Operation::Presets(items), Some(reply)) = rx.try_recv().unwrap() else {
+            panic!("expected preset-only change");
+        };
+        assert_eq!(
+            items.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            names
+        );
+        saved.settings.replace_presets(items);
+        reply.try_send(Ok((saved.clone(), false))).unwrap();
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("fade-enabled", cx);
+        window.click("add-preset", cx);
+        window.click("save-preset", cx);
+    })
+    .unwrap();
+    accept(&["自定义 1"]);
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let draft = view.read(cx).draft();
+        assert_eq!(draft.selected_preset, Some(1));
+        assert!(!draft.get_effective_profile().brightness_fade_enabled);
+        window.click("add-preset", cx);
+        window.click("save-preset", cx);
+    })
+    .unwrap();
+    accept(&["自定义 1", "自定义 2"]);
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("mode", cx);
+        window.click(("rename-preset", 1usize), cx);
+        assert_eq!(view.read(cx).draft().selected_preset, Some(2));
+        assert_eq!(window.find("preset-name").value(), Some("自定义 1"));
+        window.press("ctrl-a", cx);
+        window.input("自定义 2", cx);
+        window.click("save-preset", cx);
+        assert!(view.read(cx).error.is_some());
+        window.click("preset-name", cx);
+        window.press("ctrl-a", cx);
+        window.input("Reading", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    accept(&["Reading", "自定义 2"]);
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find_all(("delete-preset", 1usize)).is_empty(),
+            "popup still open after rename"
+        );
+        window.click("mode", cx);
+        window.click(("delete-preset", 1usize), cx);
+        assert_eq!(view.read(cx).draft().selected_preset, Some(2));
+    })
+    .unwrap();
+    accept(&["自定义 2"]);
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(view.read(cx).draft().selected_preset, Some(2));
+        window.click("fade-enabled", cx);
+        let draft = view.read(cx).draft();
+        assert_eq!(draft.selected_preset, None);
+        assert!(!draft.presets[0].profile.brightness_fade_enabled);
+        window.render_frame(cx);
+        window.click("mode", cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, _, cx| {
+        let draft = view.read(cx).draft();
+        assert_eq!(draft.selected_preset, Some(2));
+        assert!(!draft.get_effective_profile().brightness_fade_enabled);
     })
     .unwrap();
 }

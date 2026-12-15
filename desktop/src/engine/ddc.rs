@@ -3,13 +3,13 @@ use std::{
     collections::HashMap,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
-    time::{Duration, Instant},
 };
 
 enum Probe {
+    Queued,
     Checking(Receiver<bool>),
     Available,
-    Unavailable(Instant),
+    Unavailable,
     WriteRejected,
 }
 
@@ -37,9 +37,9 @@ impl Probe {
 
     fn status(&self) -> Option<bool> {
         match self {
-            Self::Checking(_) => None,
+            Self::Queued | Self::Checking(_) => None,
             Self::Available => Some(true),
-            Self::Unavailable(_) | Self::WriteRejected => Some(false),
+            Self::Unavailable | Self::WriteRejected => Some(false),
         }
     }
 }
@@ -51,8 +51,7 @@ impl Probes {
     pub fn refresh(
         &mut self,
         monitors: &mut [Monitor],
-        enabled: bool,
-        settings_opened: bool,
+        requested: bool,
         busy: impl Fn(&str) -> bool,
     ) {
         // Dropping the receiver on disconnect also invalidates stale results.
@@ -60,15 +59,11 @@ impl Probes {
             .retain(|id, _| monitors.iter().any(|m| m.stable_id == *id));
         for monitor in monitors {
             let id = &monitor.stable_id;
-            let check = match self.0.get(id) {
-                None => enabled || settings_opened,
-                Some(Probe::Available) => settings_opened,
-                Some(Probe::Unavailable(since)) => {
-                    settings_opened || (enabled && since.elapsed() >= Duration::from_secs(300))
-                }
-                _ => false,
-            };
-            if check && !busy(id) {
+            if requested && !matches!(self.0.get(id), Some(Probe::Checking(_))) {
+                self.0.insert(id.clone(), Probe::Queued);
+            }
+            // An inventory refresh can only finish a previously requested probe.
+            if matches!(self.0.get(id), Some(Probe::Queued)) && !busy(id) {
                 self.0.insert(id.clone(), Probe::start(id.clone()));
             }
             monitor.ddc_brightness = self.status(id);
@@ -82,8 +77,8 @@ impl Probes {
     pub fn failed(&mut self, id: &str, failure: Failure) {
         if let Some(probe) = self.0.get_mut(id) {
             *probe = match failure {
-                Failure::Read => Probe::Unavailable(Instant::now()),
-                // A successful read cannot clear a rejected write. Reconnect to retry.
+                Failure::Read => Probe::Unavailable,
+                // A successful read cannot clear a rejected write. Retry only on explicit refresh.
                 Failure::Write => Probe::WriteRejected,
             };
         }
@@ -95,7 +90,7 @@ impl Probes {
             let Probe::Checking(rx) = probe else { continue };
             *probe = match rx.try_recv() {
                 Ok(true) => Probe::Available,
-                Ok(false) | Err(TryRecvError::Disconnected) => Probe::Unavailable(Instant::now()),
+                Ok(false) | Err(TryRecvError::Disconnected) => Probe::Unavailable,
                 Err(TryRecvError::Empty) => continue,
             };
             changed = true;
@@ -107,6 +102,34 @@ impl Probes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_never_initiates_a_probe_or_retries_failed_devices() {
+        let mut probes = Probes::default();
+        let mut monitors = [Monitor {
+            stable_id: "a".into(),
+            name: "test".into(),
+            gdi_name: String::new(),
+            primary: false,
+            bounds: crate::native::Rect {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            },
+            ddc_brightness: None,
+        }];
+        probes.refresh(&mut monitors, false, |_| false);
+        assert!(probes.0.is_empty());
+        for state in [Probe::Unavailable, Probe::WriteRejected, Probe::Available] {
+            let cached = state.status();
+            probes.0.insert("a".into(), state);
+            probes.refresh(&mut monitors, false, |_| false);
+            assert_eq!(monitors[0].ddc_brightness, cached);
+            probes.refresh(&mut monitors, true, |_| true);
+            assert!(matches!(probes.0["a"], Probe::Queued));
+        }
+    }
 
     #[test]
     fn results_are_independent_and_disconnected_receivers_cannot_update_new_monitors() {
@@ -125,7 +148,7 @@ mod tests {
         assert_eq!(probes.status("b"), Some(false));
         probes.failed("a", Failure::Write);
         assert_eq!(probes.status("a"), Some(false));
-        probes.refresh(&mut [], true, false, |_| false);
+        probes.refresh(&mut [], false, |_| false);
         assert!(old.send(true).is_err());
         assert_eq!(probes.status("a"), None);
     }
