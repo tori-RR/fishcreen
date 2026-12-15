@@ -97,6 +97,7 @@ impl Profile {
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub target_stable_id: String,
+    pub additional_targets: Vec<String>,
     pub mode: Mode,
     pub theme_mode: ThemeMode,
     pub hardware_dimming_enabled: bool,
@@ -112,6 +113,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             target_stable_id: "DELA0E7".into(),
+            additional_targets: Vec::new(),
             mode: Mode::Daily,
             theme_mode: ThemeMode::Dark,
             hardware_dimming_enabled: true,
@@ -124,8 +126,25 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.target_stable_id.as_str())
+            .chain(self.additional_targets.iter().map(String::as_str))
+    }
+
+    pub fn set_targets(&mut self, targets: &[String]) {
+        if let Some((first, rest)) = targets.split_first() {
+            self.target_stable_id.clone_from(first);
+            self.additional_targets = rest.to_vec();
+        }
+    }
+
     pub fn normalize(&mut self) {
         self.target_stable_id = self.target_stable_id.trim().to_owned();
+        let mut ids = HashSet::from([self.target_stable_id.to_ascii_lowercase()]);
+        self.additional_targets.retain_mut(|id| {
+            *id = id.trim().to_owned();
+            !id.is_empty() && ids.insert(id.to_ascii_lowercase())
+        });
         let mut seen = HashSet::new();
         self.app_whitelist
             .retain(|path| Path::new(path).is_absolute() && seen.insert(path.to_lowercase()));
@@ -187,6 +206,9 @@ fn parse_settings(text: &str) -> AppSettings {
     };
     if let Some(value) = get(&["TargetStableId"]) {
         settings.target_stable_id = value.to_owned();
+    }
+    if let Some(value) = get(&["AdditionalTargets"]) {
+        settings.additional_targets = serde_json::from_str(value).unwrap_or_default();
     }
     if let Some(mode) = get(&["Mode"]).and_then(parse_mode) {
         settings.mode = mode;
@@ -312,7 +334,7 @@ fn settings_text(settings: &AppSettings) -> String {
     let p = &settings.custom_profile;
     format!(
         concat!(
-            "TargetStableId={}\r\nMode={:?}\r\nThemeMode={:?}\r\n",
+            "TargetStableId={}\r\nAdditionalTargets={}\r\nMode={:?}\r\nThemeMode={:?}\r\n",
             "HardwareDimmingEnabled={}\r\nShowActiveWindow={}\r\n",
             "ShowWhitelistedApps={}\r\nAppWhitelist={}\r\n",
             "CustomLeaveDelayMilliseconds={}\r\nCustomIdleBlackoutMilliseconds={}\r\n",
@@ -323,6 +345,7 @@ fn settings_text(settings: &AppSettings) -> String {
             "CustomBrightnessFadeFrames={}\r\nCustomBrightnessFadeExponent={:.1}\r\n"
         ),
         settings.target_stable_id,
+        serde_json::to_string(&settings.additional_targets).expect("screen IDs are serializable"),
         settings.mode,
         settings.theme_mode,
         settings.hardware_dimming_enabled,
@@ -527,6 +550,21 @@ mod tests {
             parse_settings("Mode=Custom\n").custom_profile,
             Profile::daily()
         );
+    }
+
+    #[test]
+    fn multiple_screens_preserve_legacy_selection_order_and_unique_ids() {
+        let mut settings = parse_settings("TargetStableId=panelA\n");
+        assert_eq!(settings.targets().collect::<Vec<_>>(), ["panelA"]);
+        settings.additional_targets = [" panelB ", "panela", "", "PANELB", "panelC", "panelD"]
+            .map(str::to_owned)
+            .to_vec();
+        let saved = parse_settings(&settings_text(&settings));
+        assert_eq!(
+            saved.targets().collect::<Vec<_>>(),
+            ["panelA", "panelB", "panelC", "panelD"]
+        );
+        assert_eq!(parse_settings(&settings_text(&saved)), saved);
     }
 
     #[test]

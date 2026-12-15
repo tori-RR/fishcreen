@@ -78,13 +78,6 @@ fn card(rows: Vec<Div>, cx: &App) -> Div {
         .rounded(cx.theme().radius_lg)
 }
 
-fn subsection(title: &'static str, rows: Vec<Div>, cx: &App) -> Div {
-    v_flex()
-        .pt_3()
-        .child(hint(title, cx).font_weight(FontWeight::SEMIBOLD))
-        .child(rows_with_dividers(rows, cx))
-}
-
 fn section(icon: IconName, title: &'static str, rows: Vec<Div>, cx: &App) -> Div {
     v_flex()
         .gap_2()
@@ -145,35 +138,71 @@ impl Settings {
     }
 
     fn screens(&self, draft: &AppSettings, width: Rems, cx: &Context<Self>) -> Div {
-        let monitor = self
-            .snapshot
-            .monitors
-            .iter()
-            .find(|m| m.stable_id == draft.target_stable_id);
-        let detail = monitor.map_or_else(
-            || "未连接或需重新绑定，自动控制已暂停".into(),
-            |m| {
-                let b = &m.bounds;
-                format!(
-                    "{} × {} · {}",
-                    b.right - b.left,
-                    b.bottom - b.top,
-                    if m.primary { "主屏" } else { "副屏" }
-                )
-            },
-        );
-        let mut rows = vec![row(
-            "生效屏幕",
-            Some(hint(detail, cx)),
-            div().w(width).flex_shrink_0().child(
-                Select::new(&self.target)
-                    .id("monitor")
-                    .accessibility_label("生效屏幕")
-                    .w_full()
-                    .disabled(self.busy),
-            ),
-            false,
-        )];
+        let mut rows = Vec::new();
+        for (index, (id, (state, _))) in draft.targets().zip(&self.screens).enumerate() {
+            let monitor = self
+                .snapshot
+                .monitors
+                .iter()
+                .find(|m| m.stable_id.eq_ignore_ascii_case(id));
+            let detail = monitor.map_or_else(
+                || "未连接或需重新绑定".into(),
+                |m| {
+                    let b = &m.bounds;
+                    format!(
+                        "{} × {} · {}",
+                        b.right - b.left,
+                        b.bottom - b.top,
+                        if m.primary { "主屏" } else { "副屏" }
+                    )
+                },
+            );
+            let action = if index == 0 {
+                let full = self.next_screen(draft).is_none();
+                Button::new("add-screen")
+                    .icon(IconName::Plus)
+                    .accessibility_label("添加生效屏幕")
+                    .tooltip(if full {
+                        "已添加所有已连接屏幕"
+                    } else {
+                        "添加生效屏幕"
+                    })
+                    .disabled(self.busy || full)
+            } else {
+                Button::new(("remove-screen", index))
+                    .icon(IconName::Minus)
+                    .accessibility_label(format!("移除生效屏幕 {}", index + 1))
+                    .tooltip("移除此屏幕")
+                    .disabled(self.busy)
+            }
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.edit_targets(index, None, window, cx);
+            }));
+            let select = Select::new(state)
+                .id(if index == 0 {
+                    ElementId::from("monitor")
+                } else {
+                    ElementId::from(("monitor", index))
+                })
+                .accessibility_label(if index == 0 {
+                    "生效屏幕".to_owned()
+                } else {
+                    format!("生效屏幕 {}", index + 1)
+                })
+                .w_full()
+                .disabled(self.busy);
+            rows.push(row(
+                "生效屏幕",
+                Some(hint(detail, cx)),
+                h_flex()
+                    .w(width)
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(select))
+                    .child(action),
+                false,
+            ));
+        }
         if let Some(model) = &self.snapshot.recovery_requires_confirmation {
             rows.push(row(
                 "旧版亮度记录",
@@ -183,7 +212,14 @@ impl Settings {
                 )),
                 Button::new("confirm-recovery")
                     .label("确认原屏幕并恢复…")
-                    .disabled(self.busy || monitor.is_none())
+                    .disabled(
+                        self.busy
+                            || !self
+                                .snapshot
+                                .monitors
+                                .iter()
+                                .any(|m| m.stable_id == draft.target_stable_id),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                 true,
             ));
@@ -437,38 +473,59 @@ impl Settings {
                             ),
                     )
                     .when(draft.hardware_dimming_enabled, |group| {
-                        let dimming = subsection(
-                            "失焦渐暗",
-                            vec![
-                                number(Field::Leave),
-                                toggle(
-                                    "fade-enabled",
-                                    "亮度渐变",
-                                    p.brightness_fade_enabled,
-                                    |this, v, window, cx| {
-                                        let mut profile = Self::profile(&this.draft());
-                                        profile.brightness_fade_enabled = v;
-                                        this.custom(profile, window, cx);
-                                    },
-                                ),
+                        let arrow = if self.advanced {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        };
+                        let advanced = Button::new("advanced")
+                            .ghost()
+                            .w_full()
+                            .px_0()
+                            .accessibility_label(if self.advanced {
+                                "收起高级选项"
+                            } else {
+                                "展开高级选项"
+                            })
+                            .disabled(self.busy)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .child("高级")
+                                    .child(Icon::new(arrow).small()),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_advanced(window, cx)
+                            }));
+                        let mut rows = vec![
+                            number(Field::Leave),
+                            number(Field::Restore),
+                            toggle(
+                                "fade-enabled",
+                                "亮度渐变",
+                                p.brightness_fade_enabled,
+                                |this, v, window, cx| {
+                                    let mut profile = Self::profile(&this.draft());
+                                    profile.brightness_fade_enabled = v;
+                                    this.custom(profile, window, cx);
+                                },
+                            ),
+                            div().py_2().child(advanced),
+                        ];
+                        if self.advanced {
+                            rows.extend([
                                 number(Field::Fade),
                                 number(Field::FadeFrames),
                                 number(Field::Exponent),
-                            ],
-                            cx,
-                        );
-                        let recovery = subsection(
-                            "亮度恢复",
-                            vec![number(Field::Restore), number(Field::RestoreFrames)],
-                            cx,
-                        );
-                        let note = hint(
-                            "硬件亮度通过 DDC 控制。帧数较高时，显示器响应可能延长实际过渡时间。",
-                            cx,
-                        );
-                        group
-                            .child(card(vec![dimming, recovery], cx))
-                            .child(note.px_1())
+                                number(Field::RestoreFrames),
+                            ]);
+                        }
+                        group.child(card(rows, cx)).when(self.advanced, |group| {
+                            group.child(hint(
+                                "硬件亮度通过 DDC 控制。帧数较高时，显示器响应可能延长实际过渡时间。", cx,
+                            ).px_1())
+                        })
                     }),
             )
             .child(section(

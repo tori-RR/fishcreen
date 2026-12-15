@@ -55,7 +55,21 @@ fn sample() -> Snapshot {
                 bottom: 2560,
             },
             primary: false,
-        }],
+        }]
+        .into_iter()
+        .chain((1..=3).map(|i| Monitor {
+            stable_id: format!("sample-{i}"),
+            name: format!("显示器 {}", i + 1),
+            gdi_name: format!("DISPLAY{}", i + 1),
+            bounds: native::Rect {
+                left: (i - 1) * 1920,
+                top: 0,
+                right: i * 1920,
+                bottom: 1080,
+            },
+            primary: i == 1,
+        }))
+        .collect(),
         status: "界面预览 · 修改不会写入设置".into(),
         brightness_dimmed: false,
         overlay_opacity: 0.,
@@ -153,7 +167,7 @@ pub async fn show(
 
 #[derive(Default, Clone, PartialEq)]
 pub struct Edits {
-    target: Option<String>,
+    targets: Option<Vec<String>>,
     mode: Option<Mode>,
     profile: Option<Profile>,
     hardware_dimming: Option<bool>,
@@ -166,8 +180,8 @@ pub struct Edits {
 
 impl Edits {
     pub fn merge(&self, mut base: AppSettings) -> AppSettings {
-        if let Some(target) = &self.target {
-            base.target_stable_id.clone_from(target);
+        if let Some(targets) = &self.targets {
+            base.set_targets(targets);
         }
         if let Some(mode) = self.mode {
             base.mode = mode;
@@ -251,7 +265,12 @@ fn targets(monitors: &[Monitor], target: &str) -> Vec<Choice<String>> {
             Choice(m.stable_id.clone(), label.into())
         })
         .collect();
-    if !choices.iter().any(|c| c.0 == target) {
+    if let Some(choice) = choices
+        .iter_mut()
+        .find(|c| c.0.eq_ignore_ascii_case(target))
+    {
+        choice.0 = target.to_owned();
+    } else {
         choices.push(Choice(target.into(), "未连接或需重新绑定".into()));
     }
     choices
@@ -268,7 +287,8 @@ struct Settings {
     snapshot: Snapshot,
     startup: bool,
     edits: Edits,
-    target: Picker<String>,
+    screens: Vec<(Picker<String>, Subscription)>,
+    advanced: bool,
     mode: Picker<Mode>,
     blackout_style: Picker<BlackoutStyle>,
     processes: Entity<SelectState<ProcessChoices>>,
@@ -304,12 +324,6 @@ impl Settings {
     ) -> Self {
         let settings = &snapshot.settings;
         theme::apply(settings.theme_mode, window, cx);
-        let target = picker(
-            targets(&snapshot.monitors, &settings.target_stable_id),
-            &settings.target_stable_id,
-            window,
-            cx,
-        );
         let mode = picker(
             MODES
                 .map(|(value, _, name)| Choice(value, name.into()))
@@ -348,22 +362,6 @@ impl Settings {
                 if let SelectEvent::Confirm(Some(path)) = event {
                     picker.update(cx, |state, cx| state.set_selected_index(None, window, cx));
                     this.add_app(path.clone(), cx);
-                }
-            }),
-            cx.subscribe_in(&target, window, |this, _, event, window, cx| {
-                if let SelectEvent::Confirm(Some(id)) = event {
-                    let old_target = this.draft().target_stable_id;
-                    this.edits.target = Some(id.clone());
-                    if old_target != *id
-                        && !this
-                            .snapshot
-                            .monitors
-                            .iter()
-                            .any(|m| m.stable_id == old_target)
-                    {
-                        this.sync_targets(id, window, cx);
-                    }
-                    this.sync(window, cx);
                 }
             }),
             cx.subscribe_in(&mode, window, |this, _, event, window, cx| {
@@ -446,7 +444,8 @@ impl Settings {
             snapshot,
             startup,
             edits: Edits::default(),
-            target,
+            screens: Vec::new(),
+            advanced: false,
             mode,
             blackout_style,
             processes,
@@ -466,6 +465,7 @@ impl Settings {
                 include_bytes!("../../../assets/fishcreen.png").to_vec(),
             )),
         };
+        this.sync_targets(window, cx);
         if this.snapshot.settings.show_whitelisted_apps {
             this.refresh_processes(window, cx);
         }
@@ -631,17 +631,99 @@ impl Settings {
                 state.set_selected_value(&draft.theme_mode, window, cx)
             });
         }
-        if !same_inventory || previous.target_stable_id != draft.target_stable_id {
-            self.sync_targets(&draft.target_stable_id, window, cx);
+        if !same_inventory || !previous.targets().eq(draft.targets()) {
+            self.sync_targets(window, cx);
         }
         self.sync_controls(&draft, window, cx);
         cx.notify();
     }
-    fn sync_targets(&self, target: &String, window: &mut Window, cx: &mut Context<Self>) {
-        self.target.update(cx, |state, cx| {
-            state.set_items(targets(&self.snapshot.monitors, target), window, cx);
-            state.set_selected_value(target, window, cx);
-        });
+    fn sync_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.draft();
+        self.screens.truncate(draft.targets().count());
+        for (index, target) in draft.targets().enumerate() {
+            let options = targets(&self.snapshot.monitors, target);
+            let value = target.to_owned();
+            if let Some((state, _)) = self.screens.get(index) {
+                state.update(cx, |state, cx| {
+                    state.set_items(options, window, cx);
+                    state.set_selected_value(&value, window, cx);
+                });
+                continue;
+            }
+            let state = picker(options, &value, window, cx);
+            let sub = cx.subscribe_in(&state, window, move |this, _, event, window, cx| {
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    this.edit_targets(index, Some(id), window, cx);
+                }
+            });
+            self.screens.push((state, sub));
+        }
+    }
+
+    fn next_screen(&self, draft: &AppSettings) -> Option<&Monitor> {
+        self.snapshot
+            .monitors
+            .iter()
+            .filter(|m| {
+                !draft
+                    .targets()
+                    .any(|id| m.stable_id.eq_ignore_ascii_case(id))
+            })
+            .min_by_key(|m| m.primary)
+    }
+
+    fn edit_targets(
+        &mut self,
+        index: usize,
+        value: Option<&String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.draft();
+        let mut ids: Vec<_> = draft.targets().map(str::to_owned).collect();
+        if self.busy || index >= ids.len() {
+            return;
+        }
+        if let Some(id) = value {
+            // Selecting an already assigned screen swaps the two rows.
+            if let Some(other) = ids.iter().position(|v| v.eq_ignore_ascii_case(id)) {
+                ids.swap(index, other);
+            } else {
+                ids[index].clone_from(id);
+            }
+        } else if index == 0 {
+            let Some(next) = self.next_screen(&draft) else {
+                return;
+            };
+            ids.push(next.stable_id.clone());
+        } else {
+            ids.remove(index);
+        }
+        self.edits.targets = (!self
+            .snapshot
+            .settings
+            .targets()
+            .eq(ids.iter().map(String::as_str)))
+        .then_some(ids);
+        self.sync_targets(window, cx);
+        self.changed(cx);
+    }
+
+    fn toggle_advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.advanced {
+            for field in [
+                Field::Fade,
+                Field::FadeFrames,
+                Field::Exponent,
+                Field::RestoreFrames,
+            ] {
+                if !self.commit_number(&FIELDS[field as usize], window, cx) {
+                    return;
+                }
+            }
+        }
+        self.advanced = !self.advanced;
+        cx.notify();
     }
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_controls(&self.draft(), window, cx);

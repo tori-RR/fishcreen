@@ -37,6 +37,12 @@ cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
 
 自动化测试 `idle_overlay_recovers_from_demotion_and_late_topmost_windows` 在桌面范围外启动真实黑幕，分别模拟取消置顶、其他屏幕的置顶小窗和移入黑幕的置顶小窗。测试期间没有新的动画帧，覆盖检查由黑幕线程独立执行。
 
+## 多屏控制
+
+在独立预览中，用加号添加至四块屏幕，检查按钮变为禁用。选择已添加的屏幕应交换行，移除后可再次添加。展开「高级」修改亮度恢复帧数，收起再展开检查数值。
+
+使用真实设备时，先保留一块未选择的屏幕。跨屏移动鼠标，确认离屏延迟和返回恢复互相独立。比较各屏幕原亮度与移除、退出后的读数。断开其中一块屏幕，检查其他屏幕仍能工作，重新连接后核对设备身份和恢复值。
+
 ## Windows 窗口显示与帧唤醒补丁
 
 `desktop/vendor/gpui-fast-windows` 来自 crates.io 的 0.1.23 发布包，省略包内 Cargo.lock，保留原许可。发布包 SHA-256 为 `990758fb623aff96f8d097d103cd41e6ad1c6538ae9399c8d3346b0b99a703ab`。

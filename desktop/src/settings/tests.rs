@@ -62,6 +62,108 @@ fn applying_only_edited_fields_preserves_new_tray_state() {
 }
 
 #[gpui_kit::test]
+fn screen_controls_add_swap_and_remove_without_changing_mode(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(1800.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find("add-screen").bounds().left() >= window.find("monitor").bounds().right()
+        );
+        for _ in 0..3 {
+            window.click("add-screen", cx);
+        }
+        assert_eq!(window.find("add-screen").disabled(), Some(true));
+        assert_eq!(
+            view.read(cx).draft().targets().collect::<Vec<_>>(),
+            ["sample", "sample-2", "sample-3", "sample-1"]
+        );
+        window.click("monitor", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            view.read(cx).draft().targets().collect::<Vec<_>>(),
+            ["sample-1", "sample-2", "sample-3", "sample"]
+        );
+        window.click(("remove-screen", 1usize), cx);
+        assert_ne!(window.find("add-screen").disabled(), Some(true));
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), _) = rx.try_recv().unwrap() else {
+        panic!("expected screen edits")
+    };
+    let applied = edits.merge(sample().settings);
+    assert_eq!(applied.mode, Mode::Daily);
+    assert_eq!(
+        applied.targets().collect::<Vec<_>>(),
+        ["sample-1", "sample-3", "sample"]
+    );
+}
+
+#[gpui_kit::test]
+fn advanced_controls_start_collapsed_and_retain_edits(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let handle = cx.open_window(size(px(572.), px(1800.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        Root::new(content, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let collapsed = window.find("idle").bounds().top();
+        assert!(
+            window.find("leave").bounds().bottom() < window.find("restore-time").bounds().top()
+        );
+        assert!(
+            window.find("restore-time").bounds().bottom()
+                < window.find("fade-enabled").bounds().top()
+        );
+        window.click("advanced", cx);
+        assert!(window.find("idle").bounds().top() > collapsed);
+        for field in ["fade", "fade-frames", "exponent", "restore-frames"] {
+            assert!(window.find(field).bounds().top() > window.find("advanced").bounds().bottom());
+        }
+        assert_eq!(window.find("apply").disabled(), Some(true));
+        window.click("restore-frames", cx);
+        window.press("ctrl-a", cx);
+        window.input("11", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("advanced", cx);
+        assert!(
+            window.find("idle").bounds().top()
+                < window.find("advanced").bounds().bottom() + px(150.)
+        );
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), _) = rx.try_recv().unwrap() else {
+        panic!("expected advanced edits")
+    };
+    assert_eq!(
+        edits
+            .merge(sample().settings)
+            .custom_profile
+            .brightness_recovery_frames,
+        11
+    );
+}
+
+#[gpui_kit::test]
 fn hardware_switch_collapses_only_dimming_and_preserves_the_profile(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (sender, rx) = async_channel::unbounded();

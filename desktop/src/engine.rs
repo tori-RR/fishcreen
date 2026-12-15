@@ -38,7 +38,6 @@ pub struct Snapshot {
 pub struct Engine {
     commands: Sender<Command>,
     shared: Arc<Mutex<Snapshot>>,
-    generation: Arc<AtomicU64>,
     stopped: AtomicBool,
     controller: Mutex<Option<JoinHandle<()>>>,
 }
@@ -109,44 +108,26 @@ struct Feedback {
 impl Engine {
     pub fn new(mut settings: AppSettings) -> Result<Arc<Self>, String> {
         settings.normalize();
-        let overlay = Overlay::new()?;
         let monitors = native::enumerate_monitors().unwrap_or_default();
-        let recovery = load_recovery();
-        let recovery_pending = recovery.as_ref().map(|v| v.is_some()).unwrap_or(true);
-        let recovery_requires_confirmation = recovery
-            .as_ref()
-            .ok()
-            .and_then(|record| record.as_ref())
-            .and_then(Recovery::confirmation_target);
         let shared = Arc::new(Mutex::new(Snapshot {
             settings: settings.clone(),
             monitors,
             status: "正在启动 Rust 调光核心…".into(),
-            brightness_dimmed: recovery_pending,
+            brightness_dimmed: false,
             overlay_opacity: 0.0,
-            recovery_requires_confirmation,
+            recovery_requires_confirmation: None,
         }));
-        let generation = Arc::new(AtomicU64::new(0));
+        let runtime = Runtime::new(&settings, shared.clone())?;
         let (commands, receiver) = mpsc::channel();
         let engine = Arc::new(Self {
             commands,
-            shared: shared.clone(),
-            generation: generation.clone(),
+            shared,
             stopped: AtomicBool::new(false),
             controller: Mutex::new(None),
         });
         let handle = thread::Builder::new()
             .name("fishcreen-control".into())
-            .spawn(move || {
-                Controller::run(
-                    settings,
-                    overlay,
-                    shared,
-                    generation,
-                    receiver,
-                    recovery_pending,
-                )
-            })
+            .spawn(move || runtime.run(receiver))
             .map_err(|e| format!("启动调光线程失败：{e}"))?;
         *engine.controller.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(engine)
@@ -214,7 +195,6 @@ impl Engine {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
         let (reply, result) = mpsc::channel();
         if self.commands.send(Command::Shutdown(reply)).is_ok()
             && result.recv_timeout(Duration::from_secs(6)).is_err()
@@ -240,19 +220,298 @@ impl Drop for Engine {
     }
 }
 
+// One cursor sample and monitor inventory drive all screens. Animations, DDC
+// cancellation, retries and durable original brightness belong to one panel.
+struct Runtime {
+    panels: Vec<Controller>,
+    shared: Arc<Mutex<Snapshot>>,
+    next_cursor_check: Instant,
+    next_monitor_refresh: Instant,
+}
+
+impl Runtime {
+    fn new(settings: &AppSettings, shared: Arc<Mutex<Snapshot>>) -> Result<Self, String> {
+        let mut panels = Vec::<Controller>::new();
+        // A removed screen may still need recovery, even after a crash or reorder.
+        for slot in recovery_slots(&config::data_dir())? {
+            let recovery = load_recovery(slot);
+            if matches!(recovery, Ok(None)) {
+                continue;
+            }
+            let id = recovery
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|r| r.target.clone())
+                .unwrap_or_default();
+            if !id.is_empty() && panels.iter().any(|p| p.id.eq_ignore_ascii_case(&id)) {
+                return Err("同一屏幕存在多份亮度恢复记录，已保留文件并停止自动调光".into());
+            }
+            let mut panel = Controller::new(settings, id, slot)?;
+            panel.may_need_restore = true;
+            panel.recovery_requires_confirmation = recovery
+                .ok()
+                .flatten()
+                .and_then(|r| r.confirmation_target());
+            panels.push(panel);
+        }
+        let now = Instant::now();
+        let mut runtime = Self {
+            panels,
+            shared,
+            next_cursor_check: now,
+            next_monitor_refresh: now,
+        };
+        runtime.panels.extend(runtime.prepare(settings)?);
+        for panel in &mut runtime.panels {
+            if panel.may_need_restore {
+                panel.queue_brightness();
+            }
+        }
+        Ok(runtime)
+    }
+
+    fn prepare(&self, settings: &AppSettings) -> Result<Vec<Controller>, String> {
+        let mut added = Vec::new();
+        for id in settings.targets() {
+            if self.panels.iter().any(|p| p.id.eq_ignore_ascii_case(id)) {
+                continue;
+            }
+            let slot = (0..)
+                .find(|slot| self.panels.iter().chain(&added).all(|p| p.slot != *slot))
+                .unwrap();
+            added.push(Controller::new(settings, id.to_owned(), slot)?);
+        }
+        Ok(added)
+    }
+
+    fn apply(&mut self, mut settings: AppSettings) -> Result<(), String> {
+        settings.normalize();
+        let added = self.prepare(&settings)?;
+        config::save(&settings)?;
+        for panel in &mut self.panels {
+            panel.restore();
+            panel.active = settings
+                .targets()
+                .any(|id| panel.id.eq_ignore_ascii_case(id));
+            panel.window_policy = native::WindowPolicy::new(&settings);
+            panel.settings = settings.clone();
+            if !panel.may_need_restore {
+                panel.status(mode_status(settings.mode));
+            }
+        }
+        self.panels.extend(added);
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settings = settings;
+        self.refresh_monitors();
+        self.publish();
+        Ok(())
+    }
+
+    fn refresh_monitors(&mut self) {
+        let delay = match native::enumerate_monitors() {
+            Ok(monitors) => {
+                for panel in &mut self.panels {
+                    panel.update_monitor(&monitors);
+                }
+                self.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .monitors = monitors;
+                MONITOR_INTERVAL
+            }
+            Err(error) => {
+                for panel in &mut self.panels {
+                    panel.update_monitor(&[]);
+                    panel.status_error(&format!("刷新显示器失败：{error}"));
+                }
+                MONITOR_ERROR_INTERVAL
+            }
+        };
+        self.next_monitor_refresh = Instant::now() + delay;
+    }
+
+    fn publish(&self) {
+        let mut snapshot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot.brightness_dimmed = self.panels.iter().any(|p| p.dimmed);
+        snapshot.overlay_opacity = self.panels.iter().map(|p| p.opacity).fold(0., f64::max);
+        snapshot.recovery_requires_confirmation = self
+            .panels
+            .iter()
+            .find_map(|p| p.recovery_requires_confirmation.clone());
+        let count = self.panels.iter().filter(|p| p.active).count();
+        let error = self
+            .panels
+            .iter()
+            .find(|p| p.error && (p.active || p.may_need_restore));
+        let message = if let Some(p) = error {
+            if count == 1 && p.active {
+                p.status.clone()
+            } else {
+                format!(
+                    "{} · {}",
+                    p.monitor.as_ref().map_or("未连接屏幕", |m| m.name.as_str()),
+                    p.status
+                )
+            }
+        } else if count > 1 {
+            let online = self
+                .panels
+                .iter()
+                .filter(|p| p.active && p.monitor.is_some())
+                .count();
+            let dimmed = self.panels.iter().filter(|p| p.active && p.dimmed).count();
+            if snapshot.settings.mode == Mode::Off {
+                mode_status(Mode::Off).to_owned()
+            } else if dimmed > 0 {
+                format!("{online}/{count} 块屏幕在线 · {dimmed} 块已调暗")
+            } else {
+                format!("{online}/{count} 块屏幕在线")
+            }
+        } else {
+            self.panels
+                .iter()
+                .find(|p| p.active)
+                .map(|p| p.status.clone())
+                .unwrap_or_default()
+        };
+        drop(snapshot);
+        publish_status(
+            &self.shared,
+            &message,
+            if error.is_some() {
+                config::log_error
+            } else {
+                config::log
+            },
+        );
+    }
+
+    fn run(mut self, commands: Receiver<Command>) {
+        let mut shutdown_reply = None;
+        loop {
+            for panel in &mut self.panels {
+                panel.poll_events(&mut self.next_monitor_refresh);
+            }
+            self.panels.retain(|p| p.active || p.may_need_restore);
+            if Instant::now() >= self.next_monitor_refresh {
+                self.refresh_monitors();
+            }
+            let now = Instant::now();
+            if now >= self.next_cursor_check {
+                self.next_cursor_check = now + CURSOR_INTERVAL;
+                let paused = self.panels.iter().any(|p| p.confirming_recovery);
+                if !paused && self.panels.iter().any(|p| p.sampling()) {
+                    let cursor = native::cursor_position();
+                    let blocked = self
+                        .panels
+                        .iter()
+                        .any(|p| p.may_need_restore && !native::is_concrete_monitor_id(&p.id));
+                    for panel in &mut self.panels {
+                        if panel.sampling() {
+                            panel.check_cursor(now, &cursor, blocked);
+                        }
+                    }
+                }
+            }
+            for panel in &mut self.panels {
+                panel.animate_overlay(Instant::now());
+                if !panel.operation_pending
+                    && panel.attempts < MAX_ATTEMPTS
+                    && panel.retry_after.is_some_and(|at| Instant::now() >= at)
+                {
+                    panel.queue_brightness();
+                }
+            }
+            self.publish();
+            let now = Instant::now();
+            let timeout = self
+                .panels
+                .iter()
+                .map(|p| p.next_wait(now, self.next_cursor_check, self.next_monitor_refresh))
+                .min()
+                .unwrap_or(CURSOR_INTERVAL);
+            match commands.recv_timeout(timeout) {
+                Ok(Command::Apply(settings, reply)) => {
+                    let _ = reply.send(self.apply(settings));
+                }
+                Ok(Command::Restore(reply)) => {
+                    for panel in &mut self.panels {
+                        panel.restore();
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                Ok(Command::ConfirmRecovery(target, reply)) => {
+                    if self
+                        .panels
+                        .iter()
+                        .any(|p| p.id.eq_ignore_ascii_case(&target) && p.may_need_restore)
+                    {
+                        let _ = reply.send(Err("所选屏幕已有待恢复的亮度记录".into()));
+                    } else if let Some(panel) = self
+                        .panels
+                        .iter_mut()
+                        .find(|p| p.recovery_requires_confirmation.is_some())
+                    {
+                        panel.confirm_recovery(target, reply);
+                    } else {
+                        let _ = reply.send(Err("没有待确认的旧亮度恢复记录".into()));
+                    }
+                }
+                Ok(Command::Refresh) => self.refresh_monitors(),
+                Ok(Command::Shutdown(reply)) => {
+                    shutdown_reply = Some(reply);
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        // Dispatch all restores before waiting, so slow displays share one deadline.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut results = Vec::new();
+        for panel in &mut self.panels {
+            panel.generation.fetch_add(1, Ordering::AcqRel);
+            let (done, result) = mpsc::channel();
+            let _ = panel.worker.send(WorkerCommand::Shutdown(done));
+            results.push(result);
+        }
+        for panel in &mut self.panels {
+            panel.hide_overlay();
+        }
+        for result in results {
+            match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => config::log("退出亮度恢复完成。"),
+                Ok(Err(error)) => config::log_error(&format!("退出恢复失败：{error}")),
+                Err(_) => config::log_error("DDC 退出恢复未在 5 秒内完成；保留恢复记录。"),
+            }
+        }
+        if let Some(reply) = shutdown_reply {
+            let _ = reply.send(());
+        }
+    }
+}
+
 struct Controller {
     settings: AppSettings,
     window_policy: native::WindowPolicy,
     overlay: Overlay,
-    shared: Arc<Mutex<Snapshot>>,
+    slot: usize,
+    id: String,
+    active: bool,
+    monitor: Option<Monitor>,
+    dimmed: bool,
+    recovery_requires_confirmation: Option<String>,
+    status: String,
+    error: bool,
     generation: Arc<AtomicU64>,
     worker: Sender<WorkerCommand>,
     feedback: Receiver<Feedback>,
     previous_cursor: Option<(i32, i32)>,
     last_movement: Instant,
     outside_since: Option<Instant>,
-    next_monitor_refresh: Instant,
-    next_cursor_check: Instant,
     intent: IntentTracker,
     operation_pending: bool,
     may_need_restore: bool,
@@ -262,7 +521,6 @@ struct Controller {
     opacity: f64,
     overlay_bounds: Option<Rect>,
     overlay_animation: OverlayAnimator,
-    target_available: bool,
     input_available: bool,
     system_events: Option<Receiver<native::SystemEvent>>,
     suspended: bool,
@@ -270,209 +528,132 @@ struct Controller {
 }
 
 impl Controller {
-    fn run(
-        settings: AppSettings,
-        mut overlay: Overlay,
-        shared: Arc<Mutex<Snapshot>>,
-        generation: Arc<AtomicU64>,
-        commands: Receiver<Command>,
-        recovery_pending: bool,
-    ) {
+    fn new(settings: &AppSettings, id: String, slot: usize) -> Result<Self, String> {
+        let mut overlay = Overlay::new()?;
+        let system_events = overlay.take_system_events();
         let (worker, requests) = mpsc::channel();
         let (feedback_sender, feedback) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
         let worker_generation = generation.clone();
-        let worker_handle = match thread::Builder::new()
-            .name("fishcreen-ddc".into())
-            .spawn(move || brightness_worker(requests, feedback_sender, worker_generation))
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                shared.lock().unwrap_or_else(|e| e.into_inner()).status =
-                    format!("启动 DDC 线程失败：{error}");
-                return;
-            }
-        };
-        let system_events = overlay.take_system_events();
+        thread::Builder::new()
+            .name(format!("fishcreen-ddc-{slot}"))
+            .spawn(move || brightness_worker(slot, requests, feedback_sender, worker_generation))
+            .map_err(|e| format!("启动 DDC 线程失败：{e}"))?;
         let now = Instant::now();
-        let mut this = Self {
-            window_policy: native::WindowPolicy::new(&settings),
-            settings,
+        Ok(Self {
+            active: settings
+                .targets()
+                .any(|target| id.eq_ignore_ascii_case(target)),
+            slot,
+            id,
+            monitor: None,
+            dimmed: false,
+            recovery_requires_confirmation: None,
+            status: mode_status(settings.mode).to_owned(),
+            error: false,
+            window_policy: native::WindowPolicy::new(settings),
+            settings: settings.clone(),
             overlay,
-            shared,
             generation: generation.clone(),
             worker,
             feedback,
             previous_cursor: None,
             last_movement: now,
             outside_since: None,
-            next_monitor_refresh: now,
-            next_cursor_check: now,
             intent: IntentTracker::new(generation),
             operation_pending: false,
-            may_need_restore: recovery_pending,
+            may_need_restore: false,
             attempts: 0,
             retry_after: None,
             immediate_restore: true,
             opacity: 0.0,
             overlay_bounds: None,
             overlay_animation: OverlayAnimator::default(),
-            target_available: false,
             input_available: true,
             system_events,
             suspended: false,
             confirming_recovery: false,
-        };
-        if recovery_pending {
-            this.queue_brightness();
+        })
+    }
+
+    fn restore(&mut self) {
+        self.transition(BrightnessIntent::Restored, true, true);
+        self.hide_overlay();
+        self.reset_activity();
+    }
+
+    fn poll_events(&mut self, next_monitor_refresh: &mut Instant) {
+        while let Ok(feedback) = self.feedback.try_recv() {
+            self.receive_feedback(feedback);
         }
-        let mut shutdown_reply = None;
-        loop {
-            while let Ok(feedback) = this.feedback.try_recv() {
-                this.receive_feedback(feedback);
-            }
-            let events: Vec<_> = this
-                .system_events
-                .as_ref()
-                .map(|events| events.try_iter().collect())
-                .unwrap_or_default();
-            for event in events {
-                match event {
-                    native::SystemEvent::Suspend | native::SystemEvent::SessionEnding => {
-                        this.suspended = true;
-                        this.hide_overlay();
-                        this.transition(BrightnessIntent::Restored, true, true);
-                    }
-                    native::SystemEvent::Resume => {
-                        this.suspended = false;
-                        this.reset_activity();
-                        this.refresh_monitors();
-                        if this.may_need_restore {
-                            this.transition(BrightnessIntent::Restored, true, true);
-                        }
-                    }
-                    native::SystemEvent::OverlayInvalidated => {
-                        // The native thread already hid the failed overlay. Drop the
-                        // cached frame so the next idle check can recreate it.
-                        this.opacity = 0.0;
-                        this.overlay_bounds = None;
-                        this.overlay_animation.reset();
-                        this.shared
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .overlay_opacity = 0.0;
-                        this.status_error("黑幕区域更新失败，将自动重试");
-                    }
-                    native::SystemEvent::DisplayChanged => {
-                        this.next_monitor_refresh =
-                            display_refresh_deadline(this.next_monitor_refresh, Instant::now());
+        let events: Vec<_> = self
+            .system_events
+            .as_ref()
+            .map(|events| events.try_iter().collect())
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                native::SystemEvent::Suspend | native::SystemEvent::SessionEnding => {
+                    self.suspended = true;
+                    self.hide_overlay();
+                    self.transition(BrightnessIntent::Restored, true, true);
+                }
+                native::SystemEvent::Resume => {
+                    self.suspended = false;
+                    self.reset_activity();
+                    *next_monitor_refresh = Instant::now();
+                    if self.may_need_restore {
+                        self.transition(BrightnessIntent::Restored, true, true);
                     }
                 }
-            }
-            let mut now = Instant::now();
-            if now >= this.next_monitor_refresh {
-                this.refresh_monitors();
-                now = Instant::now();
-            }
-            if now >= this.next_cursor_check {
-                this.next_cursor_check = now + CURSOR_INTERVAL;
-                this.check_cursor(now);
-            }
-            this.animate_overlay(Instant::now());
-            let now = Instant::now();
-            if !this.operation_pending
-                && this.attempts < MAX_ATTEMPTS
-                && this.retry_after.is_some_and(|at| now >= at)
-            {
-                this.queue_brightness();
-            }
-            let timeout = this.next_wait(Instant::now());
-            match commands.recv_timeout(timeout) {
-                Ok(Command::Apply(mut settings, reply)) => {
-                    settings.normalize();
-                    match config::save(&settings) {
-                        Ok(()) => {
-                            this.transition(BrightnessIntent::Restored, true, true);
-                            this.hide_overlay();
-                            this.reset_activity();
-                            this.window_policy = native::WindowPolicy::new(&settings);
-                            this.settings = settings.clone();
-                            this.shared
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .settings = settings;
-                            if !this.may_need_restore {
-                                this.status(mode_status(this.settings.mode));
-                            }
-                            this.refresh_monitors();
-                            let _ = reply.send(Ok(()));
-                        }
-                        Err(error) => {
-                            this.status_error(&error);
-                            let _ = reply.send(Err(error));
-                        }
-                    }
+                native::SystemEvent::OverlayInvalidated => {
+                    // The native thread already hid the failed overlay. Drop the
+                    // cached frame so the next idle check can recreate it.
+                    self.opacity = 0.0;
+                    self.overlay_bounds = None;
+                    self.overlay_animation.reset();
+                    self.status_error("黑幕区域更新失败，将自动重试");
                 }
-                Ok(Command::Restore(reply)) => {
-                    this.hide_overlay();
-                    this.reset_activity();
-                    this.transition(BrightnessIntent::Restored, true, true);
-                    let _ = reply.send(Ok(()));
+                native::SystemEvent::DisplayChanged => {
+                    *next_monitor_refresh =
+                        display_refresh_deadline(*next_monitor_refresh, Instant::now());
                 }
-                Ok(Command::ConfirmRecovery(target, reply)) => {
-                    this.hide_overlay();
-                    this.reset_activity();
-                    this.intent.transition(BrightnessIntent::Restored, true);
-                    this.immediate_restore = true;
-                    this.operation_pending = true;
-                    this.confirming_recovery = true;
-                    this.may_need_restore = true;
-                    this.attempts = 1;
-                    this.retry_after = None;
-                    this.status("正在确认原屏幕并恢复记录的亮度…");
-                    if let Err(error) = this.worker.send(WorkerCommand::ConfirmRecovery {
-                        target,
-                        generation: this.generation.load(Ordering::Acquire),
-                        reply,
-                    }) {
-                        this.operation_pending = false;
-                        this.confirming_recovery = false;
-                        if let WorkerCommand::ConfirmRecovery { reply, .. } = error.0 {
-                            let _ = reply.send(Err("DDC 线程已停止".into()));
-                        }
-                    }
-                }
-                Ok(Command::Refresh) => this.refresh_monitors(),
-                Ok(Command::Shutdown(reply)) => {
-                    shutdown_reply = Some(reply);
-                    break;
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {}
             }
-        }
-        this.generation.fetch_add(1, Ordering::AcqRel);
-        this.hide_overlay();
-        let (done, result) = mpsc::channel();
-        let _ = this.worker.send(WorkerCommand::Shutdown(done));
-        match result.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => config::log("调光核心已停止，退出亮度恢复完成。"),
-            Ok(Err(error)) => config::log_error(&format!("退出恢复失败：{error}")),
-            Err(_) => config::log_error("DDC 退出恢复未在 5 秒内完成；保留恢复记录。"),
-        }
-        if worker_handle.is_finished() {
-            let _ = worker_handle.join();
-        }
-        if let Some(reply) = shutdown_reply {
-            let _ = reply.send(());
         }
     }
 
-    fn status(&self, message: &str) {
-        publish_status(&self.shared, message, config::log);
+    fn confirm_recovery(&mut self, target: String, reply: Sender<Result<(), String>>) {
+        self.hide_overlay();
+        self.reset_activity();
+        self.intent.transition(BrightnessIntent::Restored, true);
+        self.immediate_restore = true;
+        self.operation_pending = true;
+        self.confirming_recovery = true;
+        self.may_need_restore = true;
+        self.attempts = 1;
+        self.retry_after = None;
+        self.status("正在确认原屏幕并恢复记录的亮度…");
+        if let Err(error) = self.worker.send(WorkerCommand::ConfirmRecovery {
+            target,
+            generation: self.generation.load(Ordering::Acquire),
+            reply,
+        }) {
+            self.operation_pending = false;
+            self.confirming_recovery = false;
+            if let WorkerCommand::ConfirmRecovery { reply, .. } = error.0 {
+                let _ = reply.send(Err("DDC 线程已停止".into()));
+            }
+        }
     }
 
-    fn status_error(&self, message: &str) {
-        publish_status(&self.shared, message, config::log_error);
+    fn status(&mut self, message: &str) {
+        self.error = false;
+        self.status = message.to_owned();
+    }
+
+    fn status_error(&mut self, message: &str) {
+        self.status(message);
+        self.error = true;
     }
 
     fn reset_activity(&mut self) {
@@ -481,59 +662,45 @@ impl Controller {
         self.previous_cursor = None;
     }
 
-    fn refresh_monitors(&mut self) {
-        let next_delay = match native::enumerate_monitors() {
-            Ok(monitors) => {
-                let available = monitors.iter().any(|m| {
-                    m.stable_id
-                        .eq_ignore_ascii_case(&self.settings.target_stable_id)
-                });
-                self.shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .monitors = monitors;
-                if self.target_available && !available {
-                    self.hide_overlay();
-                    self.transition(BrightnessIntent::Restored, true, true);
-                } else if !self.target_available && available {
-                    self.reset_activity();
-                    if self.may_need_restore {
-                        self.transition(BrightnessIntent::Restored, true, true);
-                    } else {
-                        self.status(mode_status(self.settings.mode));
-                    }
-                }
-                self.target_available = available;
-                if !available {
-                    self.status(
-                        if native::is_concrete_monitor_id(&self.settings.target_stable_id) {
-                            "未找到已选择的屏幕，已暂停自动暗屏"
-                        } else {
-                            "旧版屏幕选择需在设置中重新选择具体屏幕，已暂停自动暗屏"
-                        },
-                    );
-                }
-                MONITOR_INTERVAL
+    fn update_monitor(&mut self, monitors: &[Monitor]) {
+        let previous = self.monitor.is_some();
+        self.monitor = monitors
+            .iter()
+            .find(|m| m.stable_id.eq_ignore_ascii_case(&self.id))
+            .cloned();
+        if previous && self.monitor.is_none() {
+            self.restore();
+        } else if !previous && self.monitor.is_some() {
+            self.reset_activity();
+            if self.may_need_restore && !self.operation_pending {
+                self.transition(BrightnessIntent::Restored, true, true);
+            } else if !self.may_need_restore {
+                self.status(mode_status(self.settings.mode));
             }
-            Err(error) => {
-                self.status_error(&format!("刷新显示器失败：{error}"));
-                MONITOR_ERROR_INTERVAL
-            }
-        };
-        self.next_monitor_refresh = Instant::now() + next_delay;
+        }
+        if self.active && self.monitor.is_none() && !self.may_need_restore {
+            self.status(if native::is_concrete_monitor_id(&self.id) {
+                "未找到已选择的屏幕，已暂停自动暗屏"
+            } else {
+                "旧版屏幕选择需在设置中重新选择具体屏幕，已暂停自动暗屏"
+            });
+        }
     }
 
-    fn check_cursor(&mut self, now: Instant) {
-        if !cursor_sampling_allowed(self.settings.mode, self.suspended, self.confirming_recovery) {
-            return;
-        }
-        let cursor = match native::cursor_position() {
+    fn sampling(&self) -> bool {
+        self.active
+            && self.monitor.is_some()
+            && cursor_sampling_allowed(self.settings.mode, self.suspended, self.confirming_recovery)
+    }
+
+    fn check_cursor(&mut self, now: Instant, sample: &Result<(i32, i32), String>, blocked: bool) {
+        let cursor = match sample {
             Ok(cursor) => {
                 if !self.input_available {
                     self.reset_activity();
                     self.input_available = true;
                 }
-                cursor
+                *cursor
             }
             Err(error) => {
                 if self.input_available {
@@ -545,18 +712,10 @@ impl Controller {
                 return;
             }
         };
-        let target = {
-            let snapshot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            snapshot
-                .monitors
-                .iter()
-                .find(|m| {
-                    m.stable_id
-                        .eq_ignore_ascii_case(&self.settings.target_stable_id)
-                })
-                .cloned()
+        let Some(target) = self.monitor.as_ref() else {
+            return;
         };
-        let Some(target) = target else { return };
+        let inside = target.bounds.contains(cursor.0, cursor.1);
         let profile = self.settings.get_effective_profile();
         let moved = self.previous_cursor != Some(cursor);
         if moved {
@@ -566,7 +725,6 @@ impl Controller {
                 self.begin_overlay_recovery(now);
             }
         }
-        let inside = target.bounds.contains(cursor.0, cursor.1);
         let outside_ms = if inside {
             self.outside_since = None;
             0
@@ -576,7 +734,7 @@ impl Controller {
         };
         let idle_ms = now.duration_since(self.last_movement).as_millis() as u64;
         let actions = cursor_actions(&self.settings, inside, outside_ms, idle_ms, &profile);
-        if let Some(intent) = actions.brightness {
+        if let Some(intent) = actions.brightness.filter(|_| !blocked) {
             self.transition(intent, false, false);
         }
         if self.settings.mode == Mode::Movie {
@@ -619,7 +777,7 @@ impl Controller {
         self.attempts += 1;
         let request = BrightnessRequest {
             generation: self.generation.load(Ordering::Acquire),
-            target: self.settings.target_stable_id.clone(),
+            target: self.id.clone(),
             intent: self.intent.current,
             profile: self.settings.get_effective_profile(),
             immediate: self.immediate_restore,
@@ -651,18 +809,12 @@ impl Controller {
             Err(error) => Err(error.clone()),
         };
         let requires_confirmation = feedback.recovery_requires_confirmation.is_some();
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .recovery_requires_confirmation = feedback.recovery_requires_confirmation;
+        self.recovery_requires_confirmation = feedback.recovery_requires_confirmation;
         match feedback.outcome {
             Ok(completed) => {
                 if completed {
                     let dimmed = feedback.intent == BrightnessIntent::Dimmed;
-                    self.shared
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .brightness_dimmed = dimmed;
+                    self.dimmed = dimmed;
                     if !dimmed {
                         self.may_need_restore = false;
                     }
@@ -703,10 +855,6 @@ impl Controller {
             }
             self.opacity = 0.0;
             self.overlay_bounds = None;
-            self.shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .overlay_opacity = 0.0;
             return;
         }
         if alpha == opacity_alpha(self.opacity)
@@ -722,10 +870,6 @@ impl Controller {
             Ok(()) => {
                 self.opacity = opacity;
                 self.overlay_bounds = Some(target.bounds.clone());
-                self.shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .overlay_opacity = opacity;
             }
             Err(error) => {
                 // Clear the animation intent as well as its cached frame, so a
@@ -741,10 +885,6 @@ impl Controller {
         self.opacity = 0.0;
         self.overlay_bounds = None;
         let _ = self.overlay.hide();
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .overlay_opacity = 0.0;
     }
 
     fn begin_overlay_recovery(&mut self, now: Instant) {
@@ -761,18 +901,7 @@ impl Controller {
         if frame.is_none() && self.opacity <= 0.0 {
             return;
         }
-        let target = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .monitors
-            .iter()
-            .find(|m| {
-                m.stable_id
-                    .eq_ignore_ascii_case(&self.settings.target_stable_id)
-            })
-            .cloned();
-        if let Some(target) = target {
+        if let Some(target) = self.monitor.clone() {
             if let Some(opacity) = overlay_frame_for_target(
                 frame,
                 self.opacity,
@@ -786,7 +915,7 @@ impl Controller {
         }
     }
 
-    fn next_wait(&self, now: Instant) -> Duration {
+    fn next_wait(&self, now: Instant, cursor: Instant, monitor: Instant) -> Duration {
         let retry = if !self.operation_pending && self.attempts < MAX_ATTEMPTS {
             self.retry_after
         } else {
@@ -794,8 +923,8 @@ impl Controller {
         };
         controller_wait(
             now,
-            self.next_cursor_check,
-            self.next_monitor_refresh,
+            cursor,
+            monitor,
             self.overlay_animation.next_deadline(),
             retry,
         )
@@ -964,16 +1093,47 @@ impl Recovery {
     }
 }
 
-fn recovery_paths() -> [PathBuf; 3] {
-    [
+// Slot zero keeps the single-screen format. Additional slots are assigned
+// by the controller, never by display order. The record's device ID is authoritative.
+fn recovery_slots(dir: &std::path::Path) -> Result<Vec<usize>, String> {
+    let mut slots = vec![0];
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(slots),
+        Err(e) => return Err(format!("无法枚举亮度恢复记录：{e}")),
+    };
+    for entry in entries {
+        let name = entry
+            .map_err(|e| format!("无法读取亮度恢复记录目录：{e}"))?
+            .file_name();
+        let name = name.to_string_lossy();
+        if let Some(slot) = name
+            .strip_prefix("brightness-recovery-screen-")
+            .and_then(|v| v.strip_suffix(".json"))
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if slot > 0 && name == format!("brightness-recovery-screen-{slot}.json") {
+                slots.push(slot);
+            }
+        }
+    }
+    slots.sort_unstable();
+    Ok(slots)
+}
+
+fn recovery_paths(slot: usize) -> Vec<PathBuf> {
+    if slot != 0 {
+        return vec![config::data_dir().join(format!("brightness-recovery-screen-{slot}.json"))];
+    }
+    vec![
         config::data_dir().join("brightness-recovery-v2.json"),
         config::data_dir().join("brightness-recovery.txt"),
         config::legacy_data_dir().join("brightness-recovery.txt"),
     ]
 }
 
-fn load_recovery() -> Result<Option<Recovery>, String> {
-    for path in recovery_paths() {
+fn load_recovery(slot: usize) -> Result<Option<Recovery>, String> {
+    for path in recovery_paths(slot) {
         match fs::read_to_string(&path) {
             Ok(text) => return parse_recovery(&text).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1011,8 +1171,8 @@ fn parse_recovery(text: &str) -> Result<Recovery, String> {
     })
 }
 
-fn save_recovery(record: &Recovery) -> Result<(), String> {
-    save_recovery_at(&recovery_paths()[0], record)
+fn save_recovery(slot: usize, record: &Recovery) -> Result<(), String> {
+    save_recovery_at(&recovery_paths(slot)[0], record)
 }
 
 fn save_recovery_at(path: &std::path::Path, record: &Recovery) -> Result<(), String> {
@@ -1069,8 +1229,8 @@ fn may_clear_recovery(candidate: &Recovery, restored: &Recovery) -> bool {
         })
 }
 
-fn clear_recovery(record: &Recovery) -> Result<(), String> {
-    clear_recovery_at(&recovery_paths(), record)
+fn clear_recovery(slot: usize, record: &Recovery) -> Result<(), String> {
+    clear_recovery_at(&recovery_paths(slot), record)
 }
 
 fn clear_recovery_at(paths: &[PathBuf], record: &Recovery) -> Result<(), String> {
@@ -1095,6 +1255,7 @@ fn clear_recovery_at(paths: &[PathBuf], record: &Recovery) -> Result<(), String>
 }
 
 fn brightness_worker(
+    slot: usize,
     requests: Receiver<WorkerCommand>,
     feedback: Sender<Feedback>,
     generation: Arc<AtomicU64>,
@@ -1106,7 +1267,7 @@ fn brightness_worker(
                 if generation.load(Ordering::Acquire) != request.generation {
                     continue;
                 }
-                let outcome = brightness_operation(&request, &mut original, &generation);
+                let outcome = brightness_operation(slot, &request, &mut original, &generation);
                 if let Err(error) = &outcome {
                     config::log_error(&format!("DDC 操作失败：{error}"));
                 }
@@ -1128,7 +1289,7 @@ fn brightness_worker(
                 let outcome = if cancelled(Some((&generation, expected))) {
                     Err("确认恢复请求已被较新的操作取消，恢复记录未删除".into())
                 } else {
-                    confirm_legacy_recovery(&target, &mut original, (&generation, expected))
+                    confirm_legacy_recovery(slot, &target, &mut original, (&generation, expected))
                 };
                 let _ = feedback.send(Feedback {
                     generation: expected,
@@ -1141,20 +1302,21 @@ fn brightness_worker(
                 });
             }
             WorkerCommand::Shutdown(done) => {
-                let result = restore_original(&mut original, 0, 1, None).map(|_| ());
+                let result = restore_original(slot, &mut original, 0, 1, None).map(|_| ());
                 let _ = done.send(result);
                 break;
             }
         }
     }
     if original.is_some() {
-        if let Err(error) = restore_original(&mut original, 0, 1, None) {
+        if let Err(error) = restore_original(slot, &mut original, 0, 1, None) {
             config::log_error(&format!("DDC 线程结束时恢复失败，保留恢复记录：{error}"));
         }
     }
 }
 
 fn brightness_operation(
+    slot: usize,
     request: &BrightnessRequest,
     original: &mut Option<Recovery>,
     generation: &AtomicU64,
@@ -1162,6 +1324,7 @@ fn brightness_operation(
     let cancel = Some((generation, request.generation));
     if request.intent == BrightnessIntent::Restored {
         return restore_original(
+            slot,
             original,
             if request.immediate {
                 0
@@ -1173,14 +1336,14 @@ fn brightness_operation(
         );
     }
     if original.is_none() {
-        *original = load_recovery()?;
+        *original = load_recovery(slot)?;
     }
     if original
         .as_ref()
         .is_some_and(|r| !r.target.eq_ignore_ascii_case(&request.target))
     {
         // Finish recovery on the previous monitor before capturing another original value.
-        restore_original(original, 0, 1, None)?;
+        restore_original(slot, original, 0, 1, None)?;
     }
     if cancelled(cancel) {
         return Ok(false);
@@ -1198,7 +1361,7 @@ fn brightness_operation(
             }),
             legacy_source: None,
         };
-        save_recovery(&record)?;
+        save_recovery(slot, &record)?;
         *original = Some(record);
     }
     let duration = if request.profile.brightness_fade_enabled {
@@ -1219,13 +1382,14 @@ fn brightness_operation(
 }
 
 fn restore_original(
+    slot: usize,
     original: &mut Option<Recovery>,
     duration_ms: u32,
     frames: u32,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> Result<bool, String> {
     if original.is_none() {
-        *original = load_recovery()?;
+        *original = load_recovery(slot)?;
     }
     let Some(record) = original.clone() else {
         return Ok(true);
@@ -1250,7 +1414,9 @@ fn restore_original(
         TimingPolicy::SkipExpired,
         cancel,
     );
-    if !complete_recovery(original, &record, outcome, clear_recovery)? {
+    if !complete_recovery(original, &record, outcome, |record| {
+        clear_recovery(slot, record)
+    })? {
         return Ok(false);
     }
     config::log(&format!(
@@ -1304,12 +1470,13 @@ fn bind_legacy_recovery(
 }
 
 fn confirm_legacy_recovery(
+    slot: usize,
     target: &str,
     original: &mut Option<Recovery>,
     cancel: (&AtomicU64, u64),
 ) -> Result<bool, String> {
     if original.is_none() {
-        *original = load_recovery()?;
+        *original = load_recovery(slot)?;
     }
     let record = original
         .as_ref()
@@ -1331,10 +1498,10 @@ fn confirm_legacy_recovery(
     let rebound = bind_legacy_recovery(record, handle.target_id(), &brightness)?;
     // The old text file remains intact until the newly bound operation has
     // finished and read back successfully. Failed writes do not alter `original`.
-    backup_legacy_recovery_at(&recovery_paths()[1..], record)?;
-    save_recovery(&rebound)?;
+    backup_legacy_recovery_at(&recovery_paths(slot)[1..], record)?;
+    save_recovery(slot, &rebound)?;
     *original = Some(rebound);
-    restore_original(original, 0, 1, Some(cancel))
+    restore_original(slot, original, 0, 1, Some(cancel))
 }
 
 fn cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
@@ -1604,6 +1771,102 @@ mod tests {
             cursor_actions(&settings, false, 1499, 0, &profile).brightness,
             None
         );
+    }
+
+    #[test]
+    fn four_panels_track_the_cursor_and_restore_independently() {
+        let monitors: Vec<_> = (0..4)
+            .map(|i| Monitor {
+                stable_id: PANEL_A.replace("INSTANCE_A", &format!("INSTANCE_{i}")),
+                name: "identical panels".into(),
+                gdi_name: format!("DISPLAY{i}"),
+                primary: i == 0,
+                bounds: Rect {
+                    left: (i - 1) * 100,
+                    right: i * 100,
+                    top: 0,
+                    bottom: 100,
+                },
+            })
+            .collect();
+        let mut settings = AppSettings {
+            mode: Mode::Movie,
+            ..Default::default()
+        };
+        settings.set_targets(
+            &monitors
+                .iter()
+                .map(|m| m.stable_id.clone())
+                .collect::<Vec<_>>(),
+        );
+        let mut panels: Vec<_> = monitors
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut panel = Controller::new(&settings, m.stable_id.clone(), i).unwrap();
+                // Capture requests without sending any to a real DDC worker.
+                let (sender, rx) = mpsc::channel();
+                panel.worker = sender;
+                panel.update_monitor(&monitors);
+                (panel, rx)
+            })
+            .collect();
+        let now = Instant::now();
+        let away = now + Duration::from_secs(2);
+        for (i, (panel, rx)) in panels.iter_mut().enumerate() {
+            panel.check_cursor(now, &Ok((-50, 50)), false);
+            panel.check_cursor(away, &Ok((-50, 50)), false);
+            if i == 0 {
+                assert!(rx.try_recv().is_err());
+                assert_eq!(panel.overlay_animation.tick(away), None);
+            } else {
+                let WorkerCommand::Change(request) = rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(request.target, monitors[i].stable_id);
+                assert_eq!(request.intent, BrightnessIntent::Dimmed);
+                assert_eq!(panel.overlay_animation.tick(away), Some(1.));
+            }
+        }
+        for (i, (panel, rx)) in panels.iter_mut().enumerate() {
+            panel.check_cursor(away, &Ok((150, 50)), false);
+            if i == 2 {
+                let WorkerCommand::Change(request) = rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(request.target, monitors[i].stable_id);
+                assert_eq!(request.intent, BrightnessIntent::Restored);
+            } else {
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        panels[3].0.update_monitor(&monitors[..3]);
+        assert!(!panels[3].0.sampling());
+        assert!(panels[1].0.sampling());
+        assert_eq!(panels[1].0.intent.current, BrightnessIntent::Dimmed);
+        assert_eq!(panels[3].0.intent.current, BrightnessIntent::Restored);
+    }
+
+    #[test]
+    fn a_missing_slot_does_not_hide_or_clear_other_panels_recovery() {
+        let dir = RecoveryTestDirectory::new();
+        let path = |slot| dir.0.join(recovery_paths(slot)[0].file_name().unwrap());
+        let mut a = recovery_v2();
+        a.target = PANEL_A.into();
+        let mut b = a.clone();
+        b.target = PANEL_B.into();
+        b.brightness = 37;
+        save_recovery_at(&path(0), &a).unwrap();
+        save_recovery_at(&path(3), &b).unwrap();
+        assert_eq!(recovery_slots(&dir.0).unwrap(), [0, 3]);
+        clear_recovery_at(&[path(0)], &a).unwrap();
+        assert_eq!(
+            parse_recovery(&fs::read_to_string(path(3)).unwrap()).unwrap(),
+            b
+        );
+        assert_eq!(recovery_slots(&dir.0).unwrap(), [0, 3]);
+        clear_recovery_at(&[path(3)], &b).unwrap();
+        assert_eq!(recovery_slots(&dir.0).unwrap(), [0]);
     }
 
     #[test]
