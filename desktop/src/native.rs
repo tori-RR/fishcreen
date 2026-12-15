@@ -1782,6 +1782,15 @@ mod tests {
             },
             0
         );
+        // Joining the topmost group need not put a non-activating popup
+        // above an existing topmost window. Establish the test order explicitly.
+        if !popup_above() {
+            assert_ne!(
+                unsafe { SetWindowPos(window, popup.0, 0, 0, 0, 0, flags) },
+                0
+            );
+        }
+        assert!(topmost() && popup_above(), "failed to arrange test windows");
         thread::sleep(Duration::from_millis(250));
         assert!(popup_above());
         assert_ne!(
