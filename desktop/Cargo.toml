@@ -31,6 +31,7 @@ strip = true
 panic = "unwind"
 
 [dev-dependencies]
+tempfile = "3"
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "e226cb24ad6833bd6e5b7311f386e3c84853ed35", default-features = false, features = ["gpui-fast", "test-support"] }
 
 [profile.dev]

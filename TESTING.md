@@ -15,7 +15,7 @@ cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
 - `build.ps1 -Preview` 直接从构建目录打开独立预览。仅在显式指定 `-OutputDirectory` 时才会先部署到指定目录。
 - `--preview` 使用内存中的示例设置，可和日常版同时打开。白名单选择器读取本机当前进程。预览不会启动托盘、读写开机项、加载亮度恢复记录或调用 DDC。关闭预览后修改丢弃。
 - `--settings` 打开实际设置，`--paused` 暂停自动调光。后者仍使用正式配置和恢复流程。日常实例运行期间，单击托盘打开设置。
-- `--diagnose` 将版本、配置、显示器和开机启动状态写入 `%LOCALAPPDATA%\fishcreen\diagnostics.json`。
+- `--diagnose` 将版本、配置、显示器和开机启动状态写入 `%LOCALAPPDATA%\fishcreen\diagnostics.json`。诊断只读设置，不触发迁移，导出时省略 `appWhitelist` 内的本地程序路径。
 
 ## 界面验收
 

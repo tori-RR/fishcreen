@@ -1846,6 +1846,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "tempfile",
  "tray-icon",
  "windows-sys 0.61.2",
 ]

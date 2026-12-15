@@ -43,7 +43,13 @@ fn main() {
         return;
     }
     if args.iter().any(|v| v == "--diagnose") {
-        let diagnostics = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "shell": "GPUI", "settings": config::load(), "monitors": native::enumerate_monitors(), "startupEnabled": native::startup_enabled() });
+        let diagnostics = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "shell": "GPUI",
+            "settings": config::diagnostic_settings(),
+            "monitors": native::enumerate_monitors(),
+            "startupEnabled": native::startup_enabled()
+        });
         let path = config::data_dir().join("diagnostics.json");
         let _ = std::fs::create_dir_all(config::data_dir());
         let _ = std::fs::write(

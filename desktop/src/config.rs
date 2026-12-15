@@ -162,7 +162,7 @@ pub struct AppSettings {
     pub hardware_dimming_enabled: bool,
     pub show_active_window: bool,
     pub show_whitelisted_apps: bool,
-    // Keep local executable paths in settings.txt, out of exported diagnostics.
+    // Only the local settings writer includes executable paths, never diagnostics.
     #[serde(skip_serializing)]
     pub app_whitelist: Vec<String>,
     pub custom_profile: Profile,
@@ -268,18 +268,71 @@ fn local_data_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+const SETTINGS_VERSION: u32 = 1;
+const SETTINGS_FILE: &str = "settings.json";
+
 pub fn load() -> Result<AppSettings, String> {
-    let primary = data_dir().join("settings.txt");
-    let legacy = legacy_data_dir().join("settings.txt");
-    let path = if primary.exists() { primary } else { legacy };
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok(parse_settings(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
+    load_from(&data_dir(), &legacy_data_dir(), true)
+}
+
+// Diagnostics run without the single-instance guard and must never migrate or save.
+pub fn diagnostic_settings() -> Result<AppSettings, String> {
+    load_from(&data_dir(), &legacy_data_dir(), false)
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("读取设置失败（{}）：{e}", path.display())),
     }
 }
 
-fn parse_settings(text: &str) -> AppSettings {
+fn load_from(directory: &Path, legacy: &Path, initialize: bool) -> Result<AppSettings, String> {
+    let path = directory.join(SETTINGS_FILE);
+    if let Some(text) = read_optional(&path)? {
+        return parse_json(&text);
+    }
+    let mut settings = AppSettings::default();
+    for source in [directory, legacy] {
+        if let Some(text) = read_optional(&source.join("settings.txt"))? {
+            settings = parse_legacy_settings(&text);
+            break;
+        }
+    }
+    if initialize {
+        write_settings(&path, &settings)?;
+    }
+    Ok(settings)
+}
+
+fn parse_json(text: &str) -> Result<AppSettings, String> {
+    #[derive(Deserialize)]
+    struct Document {
+        version: u32,
+        #[serde(flatten)]
+        settings: AppSettings,
+    }
+
+    let mut doc: Document =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| {
+            format!(
+                "settings.json 格式错误（第 {} 行，第 {} 列），已保留原文件",
+                e.line(),
+                e.column()
+            )
+        })?;
+    if doc.version != SETTINGS_VERSION {
+        return Err(format!(
+            "不支持 settings.json 版本 {}，已保留原文件",
+            doc.version
+        ));
+    }
+    doc.settings.normalize();
+    Ok(doc.settings)
+}
+
+fn parse_legacy_settings(text: &str) -> AppSettings {
     let mut settings = AppSettings::default();
     let text = text.trim_start_matches('\u{feff}').trim();
     if !text.contains('=') {
@@ -429,67 +482,39 @@ fn parse_mode(value: &str) -> Option<Mode> {
 }
 
 pub fn save(settings: &AppSettings) -> Result<(), String> {
-    let mut settings = settings.clone();
-    settings.normalize();
-    let directory = data_dir();
-    fs::create_dir_all(&directory).map_err(|e| format!("创建设置目录失败：{e}"))?;
-    let path = directory.join("settings.txt");
-    let backup = directory.join("settings.before-gpui.txt");
-    if path.exists() && !backup.exists() {
-        fs::copy(&path, &backup).map_err(|e| format!("备份原版设置失败：{e}"))?;
-    }
-    atomic_write(&path, settings_text(&settings).as_bytes())
+    save_to(&data_dir().join(SETTINGS_FILE), settings)
 }
 
-fn settings_text(settings: &AppSettings) -> String {
-    let p = &settings.custom_profile;
-    format!(
-        concat!(
-            "TargetStableId={}\r\nAdditionalTargets={}\r\nMode={:?}\r\nThemeMode={:?}\r\n",
-            "Presets={}\r\nSelectedPreset={}\r\n",
-            "HardwareDimmingEnabled={}\r\nShowActiveWindow={}\r\n",
-            "ShowWhitelistedApps={}\r\nAppWhitelist={}\r\n",
-            "CustomLeaveDelayMilliseconds={}\r\nCustomIdleBlackoutMilliseconds={}\r\n",
-            "CustomBlackoutOnLeave={}\r\n",
-            "CustomBlackoutLeaveDelayMilliseconds={}\r\n",
-            "CustomBlackoutRecoveryMilliseconds={}\r\nCustomBrightnessRecoveryMilliseconds={}\r\n",
-            "CustomBrightnessRecoveryFrames={}\r\nCustomBrightnessFadeDurationMilliseconds={}\r\n",
-            "CustomBrightnessFadeEnabled={}\r\nCustomBlackoutFadeEnabled={}\r\n",
-            "CustomBlackoutStyle={:?}\r\nCustomSlatCount={}\r\n",
-            "CustomSlatPerspective={}\r\nCustomSlatBrightness={}\r\nCustomSlatCloseMilliseconds={}\r\n",
-            "CustomBrightnessFadeFrames={}\r\nCustomBrightnessFadeExponent={:.1}\r\n"
-        ),
-        settings.target_stable_id,
-        serde_json::to_string(&settings.additional_targets).expect("screen IDs are serializable"),
-        settings.mode,
-        settings.theme_mode,
-        serde_json::to_string(&settings.presets).expect("presets are serializable"),
-        settings
-            .selected_preset
-            .map(|id| id.to_string())
-            .unwrap_or_default(),
-        settings.hardware_dimming_enabled,
-        settings.show_active_window,
-        settings.show_whitelisted_apps,
-        serde_json::to_string(&settings.app_whitelist).expect("string list is JSON serializable"),
-        p.leave_delay_milliseconds,
-        p.idle_blackout_milliseconds,
-        p.blackout_on_leave,
-        p.blackout_leave_delay_milliseconds,
-        p.blackout_recovery_milliseconds,
-        p.brightness_recovery_milliseconds,
-        p.brightness_recovery_frames,
-        p.brightness_fade_duration_milliseconds,
-        p.brightness_fade_enabled,
-        p.blackout_style != BlackoutStyle::Instant,
-        p.blackout_style,
-        p.slat_count,
-        p.slat_perspective,
-        p.slat_brightness,
-        p.slat_close_milliseconds,
-        p.brightness_fade_frames,
-        p.brightness_fade_exponent,
-    )
+fn save_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    // A file edited or replaced while the app is running may no longer be readable by us.
+    if let Some(text) = read_optional(path)? {
+        parse_json(&text)?;
+    }
+    let mut settings = settings.clone();
+    settings.normalize();
+    write_settings(path, &settings)
+}
+
+fn write_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    atomic_write(path, settings_json(settings)?.as_bytes())
+}
+
+fn settings_json(settings: &AppSettings) -> Result<String, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LocalDocument<'a> {
+        version: u32,
+        #[serde(flatten)]
+        settings: &'a AppSettings,
+        app_whitelist: &'a [String],
+    }
+
+    serde_json::to_string_pretty(&LocalDocument {
+        version: SETTINGS_VERSION,
+        settings,
+        app_whitelist: &settings.app_whitelist,
+    })
+    .map_err(|e| format!("序列化设置失败：{e}"))
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -562,6 +587,85 @@ pub fn log_error(message: &str) {
 mod tests {
     use super::*;
 
+    fn json_round_trip(settings: &AppSettings) -> AppSettings {
+        parse_json(&settings_json(settings).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn migration_preserves_local_paths_and_only_writes_json_once() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let legacy = dir.join("previous");
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("settings.txt"), "movie").unwrap();
+        let txt = dir.join("settings.txt");
+        let json = dir.join(SETTINGS_FILE);
+        let original = concat!(
+            "\u{feff}Mode=Custom\r\nTargetStableId=panel1\r\nAdditionalTargets=[\"panel2\"]\r\n",
+            "Presets=[{\"id\":7,\"name\":\"夜间 = 1\",\"mode\":\"Custom\",\"profile\":{\"slatCount\":29}}]\r\n",
+            "SelectedPreset=7\r\nCustomBlackoutOnLeave=true\r\nCustomBlackoutLeaveDelayMilliseconds=2300\r\n",
+            "ShowWhitelistedApps=true\r\nAppWhitelist=[\"C:\\\\工具\\\\播放器.exe\"]\r\n"
+        );
+        fs::write(&txt, original).unwrap();
+        let reported = load_from(dir, &legacy, false).unwrap();
+        assert!(!json.exists());
+        assert!(!serde_json::to_string(&reported)
+            .unwrap()
+            .contains("播放器.exe"));
+
+        let mut settings = load_from(dir, &legacy, true).unwrap();
+        assert_eq!(settings, reported);
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["additionalTargets"][0], "panel2");
+        assert_eq!(value["appWhitelist"][0], r"C:\工具\播放器.exe");
+        assert_eq!(value["presets"][0]["name"], "夜间 = 1");
+        assert_eq!(
+            value["customProfile"]["blackoutLeaveDelayMilliseconds"],
+            2300
+        );
+        assert_eq!(settings.get_effective_profile().slat_count, 29);
+        assert_eq!(load_from(dir, &legacy, true).unwrap(), settings);
+        settings.show_active_window = true;
+        save_to(&json, &settings).unwrap();
+        assert_eq!(load_from(dir, &legacy, true).unwrap(), settings);
+        assert_eq!(fs::read_to_string(txt).unwrap(), original);
+    }
+
+    #[test]
+    fn first_launch_imports_previous_directory_or_creates_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path();
+        for (name, mode) in [("fresh", Mode::Daily), ("imported", Mode::Movie)] {
+            let dir = root.path().join(name);
+            if mode == Mode::Movie {
+                fs::write(legacy.join("settings.txt"), "movie").unwrap();
+            }
+            assert_eq!(load_from(&dir, legacy, true).unwrap().mode, mode);
+            assert!(dir.join(SETTINGS_FILE).is_file());
+            assert!(!dir.join("settings.txt").exists());
+        }
+    }
+
+    #[test]
+    fn invalid_or_newer_json_is_never_replaced_by_legacy_or_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let path = dir.join(SETTINGS_FILE);
+        fs::write(dir.join("settings.txt"), "movie").unwrap();
+        for text in [
+            "{",
+            "{}",
+            r#"{"version":2}"#,
+            r#"{"version":1,"appWhitelist":false}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(load_from(dir, dir, true).is_err());
+            assert!(save_to(&path, &AppSettings::default()).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
     #[test]
     fn preset_round_trip_rename_and_delete_preserve_running_profile() {
         let mut settings = AppSettings {
@@ -578,7 +682,7 @@ mod tests {
             }],
             ..AppSettings::default()
         };
-        assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        assert_eq!(json_round_trip(&settings), settings);
         let mut renamed = settings.presets.clone();
         renamed[0].name = "工作".into();
         settings.replace_presets(renamed);
@@ -588,15 +692,15 @@ mod tests {
         settings.replace_presets(vec![]);
         assert_eq!(settings.selected_preset, None);
         assert_eq!(settings.get_effective_profile().slat_count, 31);
-        assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        assert_eq!(json_round_trip(&settings), settings);
     }
 
     #[test]
     fn leave_blackout_is_opt_in_and_one_second_survives_settings_and_presets() {
-        let old = parse_settings("Mode=Custom\nCustomIdleBlackoutMilliseconds=5000\n");
+        let old = parse_legacy_settings("Mode=Custom\nCustomIdleBlackoutMilliseconds=5000\n");
         assert!(!old.custom_profile.blackout_on_leave);
         assert_eq!(old.custom_profile.idle_blackout_milliseconds, 5000);
-        let mut settings = parse_settings(
+        let mut settings = parse_legacy_settings(
             "Mode=Custom\nCustomIdleBlackoutMilliseconds=250\nCustomBlackoutOnLeave=True\n",
         );
         assert_eq!(settings.custom_profile.idle_blackout_milliseconds, 1000);
@@ -610,9 +714,10 @@ mod tests {
             profile: settings.custom_profile.clone(),
         });
         settings.selected_preset = Some(1);
-        assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        assert_eq!(json_round_trip(&settings), settings);
         for (input, expected) in [(-1, 0), (10_001, 10_000)] {
-            let parsed = parse_settings(&format!("CustomBlackoutLeaveDelayMilliseconds={input}\n"));
+            let parsed =
+                parse_legacy_settings(&format!("CustomBlackoutLeaveDelayMilliseconds={input}\n"));
             assert_eq!(
                 parsed.custom_profile.blackout_leave_delay_milliseconds,
                 expected
@@ -623,11 +728,16 @@ mod tests {
     #[test]
     fn old_blinds_keep_sixteen_slats_and_custom_counts_round_trip() {
         let old = "Mode=Custom\nCustomBlackoutStyle=Blinds\n";
-        assert_eq!(parse_settings(old).get_effective_profile().slat_count, 16);
+        assert_eq!(
+            parse_legacy_settings(old)
+                .get_effective_profile()
+                .slat_count,
+            16
+        );
         for (value, expected) in [("-1", 10), ("31", 31), ("51", 50), ("bad", 16)] {
-            let settings = parse_settings(&format!("{old}CustomSlatCount={value}"));
+            let settings = parse_legacy_settings(&format!("{old}CustomSlatCount={value}"));
             assert_eq!(settings.get_effective_profile().slat_count, expected);
-            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+            assert_eq!(json_round_trip(&settings), settings);
         }
     }
 
@@ -640,7 +750,7 @@ mod tests {
         ] {
             let preset = serde_json::json!([{"id":1,"name":"night","mode":"Custom",
                 "profile":{"blackoutStyle":old,"slatCount":30}}]);
-            let mut settings = parse_settings(&format!(
+            let mut settings = parse_legacy_settings(&format!(
                 "Mode=Custom\nCustomBlackoutStyle={old}\nCustomSlatCount=30\nPresets={preset}\nSelectedPreset=1"
             ));
             assert_eq!(settings.presets.len(), 1);
@@ -654,7 +764,7 @@ mod tests {
             assert_eq!((p.slat_count, p.slat_close_milliseconds), (30, 3000));
             p.slat_brightness = 37;
             p.slat_close_milliseconds = 6400;
-            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+            assert_eq!(json_round_trip(&settings), settings);
         }
     }
 
@@ -674,14 +784,9 @@ mod tests {
                 Blinds,
             ),
         ] {
-            let settings = parse_settings(text);
+            let settings = parse_legacy_settings(text);
             assert_eq!(settings.custom_profile.blackout_style, style);
-            let saved = settings_text(&settings);
-            assert!(saved.contains(&format!(
-                "CustomBlackoutFadeEnabled={}\r\n",
-                style != Instant
-            )));
-            assert_eq!(parse_settings(&saved), settings);
+            assert_eq!(json_round_trip(&settings), settings);
         }
     }
 
@@ -713,7 +818,7 @@ mod tests {
 
     #[test]
     fn legacy_steps_migrate_and_frames_take_precedence() {
-        let settings = parse_settings(concat!(
+        let settings = parse_legacy_settings(concat!(
             "\u{feff}Mode=Custom\r\nThemeMode=Dark\r\nTargetStableId=DELA0E7\r\n",
             "CustomBrightnessFadeSteps=15\r\nCustomBrightnessFadeFrames=42\r\n",
             "CustomBrightnessRecoverySteps=9\r\nCustomBrightnessRecoveryMilliseconds=0\r\n"
@@ -723,7 +828,7 @@ mod tests {
         assert_eq!(settings.custom_profile.brightness_fade_frames, 42);
         assert_eq!(settings.custom_profile.brightness_recovery_frames, 9);
         assert_eq!(settings.custom_profile.brightness_recovery_milliseconds, 0);
-        assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        assert_eq!(json_round_trip(&settings), settings);
     }
 
     #[test]
@@ -747,7 +852,7 @@ mod tests {
 
     #[test]
     fn invalid_legacy_values_are_bounded_without_erasing_target() {
-        let settings = parse_settings(concat!(
+        let settings = parse_legacy_settings(concat!(
             "TargetStableId=MISSING\nCustomLeaveDelayMilliseconds=-10\n",
             "CustomBrightnessFadeDurationMilliseconds=99999\n",
             "CustomBrightnessRecoveryFrames=99999\nCustomBrightnessFadeExponent=NaN\n"
@@ -766,26 +871,26 @@ mod tests {
 
     #[test]
     fn one_line_legacy_mode_and_missing_new_fields_keep_defaults() {
-        assert_eq!(parse_settings("movie\r\n").mode, Mode::Movie);
+        assert_eq!(parse_legacy_settings("movie\r\n").mode, Mode::Movie);
         assert_eq!(
-            parse_settings("Mode=Custom\n").custom_profile,
+            parse_legacy_settings("Mode=Custom\n").custom_profile,
             Profile::daily()
         );
     }
 
     #[test]
     fn multiple_screens_preserve_legacy_selection_order_and_unique_ids() {
-        let mut settings = parse_settings("TargetStableId=panelA\n");
+        let mut settings = parse_legacy_settings("TargetStableId=panelA\n");
         assert_eq!(settings.targets().collect::<Vec<_>>(), ["panelA"]);
         settings.additional_targets = [" panelB ", "panela", "", "PANELB", "panelC", "panelD"]
             .map(str::to_owned)
             .to_vec();
-        let saved = parse_settings(&settings_text(&settings));
+        let saved = json_round_trip(&settings);
         assert_eq!(
             saved.targets().collect::<Vec<_>>(),
             ["panelA", "panelB", "panelC", "panelD"]
         );
-        assert_eq!(parse_settings(&settings_text(&saved)), saved);
+        assert_eq!(json_round_trip(&saved), saved);
     }
 
     #[test]
@@ -795,19 +900,19 @@ mod tests {
             "movie\r\n",
             "Mode=Custom\nHardwareDimmingEnabled=invalid",
         ] {
-            assert!(parse_settings(text).hardware_dimming_enabled);
+            assert!(parse_legacy_settings(text).hardware_dimming_enabled);
         }
         assert!(
             serde_json::from_str::<AppSettings>("{}")
                 .unwrap()
                 .hardware_dimming_enabled
         );
-        let mut settings = parse_settings("HardwareDimmingEnabled=False\n");
+        let mut settings = parse_legacy_settings("HardwareDimmingEnabled=False\n");
         assert!(!settings.hardware_dimming_enabled);
         settings.custom_profile.brightness_fade_frames = 41;
         for mode in [Mode::Movie, Mode::Off, Mode::Custom, Mode::Daily] {
             settings.mode = mode;
-            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+            assert_eq!(json_round_trip(&settings), settings);
         }
     }
 
@@ -820,7 +925,7 @@ mod tests {
             "Mode=Custom\n",
             "ShowActiveWindow=invalid\n",
         ] {
-            assert!(!parse_settings(text).show_active_window);
+            assert!(!parse_legacy_settings(text).show_active_window);
         }
         let settings: AppSettings = serde_json::from_str(
             r#"{"mode":"Custom","customProfile":{"brightnessFadeFrames":41}}"#,
@@ -832,7 +937,7 @@ mod tests {
 
     #[test]
     fn active_window_setting_parses_and_roundtrips_without_losing_custom_values() {
-        let settings = parse_settings(concat!(
+        let settings = parse_legacy_settings(concat!(
             "Mode=Custom\nShowActiveWindow=True\nTargetStableId=TEST-MONITOR\n",
             "CustomLeaveDelayMilliseconds=2200\nCustomBrightnessFadeFrames=45\n",
             "CustomBrightnessRecoveryMilliseconds=800\nCustomBlackoutFadeEnabled=False\n"
@@ -849,10 +954,8 @@ mod tests {
             settings.custom_profile.blackout_style,
             BlackoutStyle::Instant
         );
-        let persisted = settings_text(&settings);
-        assert!(persisted.contains("ShowActiveWindow=true\r\n"));
-        assert_eq!(parse_settings(&persisted), settings);
-        assert!(!parse_settings("ShowActiveWindow=FALSE\n").show_active_window);
+        assert_eq!(json_round_trip(&settings), settings);
+        assert!(!parse_legacy_settings("ShowActiveWindow=FALSE\n").show_active_window);
 
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(json["showActiveWindow"], true);
@@ -861,7 +964,7 @@ mod tests {
 
     #[test]
     fn whitelist_is_global_and_survives_disabling_and_legacy_settings() {
-        let mut settings = parse_settings("ShowActiveWindow=true\nAppWhitelist=bad");
+        let mut settings = parse_legacy_settings("ShowActiveWindow=true\nAppWhitelist=bad");
         assert!(settings.show_active_window);
         assert!(!settings.show_whitelisted_apps);
         assert!(settings.app_whitelist.is_empty());
@@ -880,7 +983,7 @@ mod tests {
         );
         for enabled in [true, false] {
             settings.show_whitelisted_apps = enabled;
-            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+            assert_eq!(json_round_trip(&settings), settings);
             assert!(serde_json::to_value(&settings)
                 .unwrap()
                 .get("appWhitelist")
@@ -902,7 +1005,7 @@ mod tests {
             settings.mode = mode;
             assert!(settings.show_active_window);
             assert_eq!(settings.get_effective_profile(), expected);
-            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+            assert_eq!(json_round_trip(&settings), settings);
         }
     }
 }
