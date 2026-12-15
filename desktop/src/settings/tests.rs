@@ -2,6 +2,52 @@ use super::{bind_keys, sample, Edits, Event, Mode, Operation, Settings, ThemeMod
 use gpui_kit::{base::Root, px, size, test::TestWindowExt, AppContext, TestAppContext};
 
 #[test]
+fn explicit_theme_overrides_system_and_system_tracks_both_modes() {
+    use gpui_kit::WindowAppearance::{Dark, Light};
+    for system in [Dark, Light] {
+        assert!(super::theme::resolve(ThemeMode::Dark, system).is_dark());
+        assert!(!super::theme::resolve(ThemeMode::Light, system).is_dark());
+        assert_eq!(
+            super::theme::resolve(ThemeMode::System, system).is_dark(),
+            system == Dark
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn cancelling_theme_preview_restores_tray_preference(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut picker = None;
+    let handle = cx.open_window(size(px(572.), px(850.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        picker = Some(content.read(cx).appearance.clone());
+        Root::new(content, window, cx)
+    });
+    cx.update(|cx| {
+        picker.unwrap().update(cx, |_, cx| {
+            cx.emit(
+                super::SelectEvent::<Vec<super::Choice<ThemeMode>>>::Confirm(Some(
+                    ThemeMode::Light,
+                )),
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::PreviewTheme(Some(ThemeMode::Light)))
+    ));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(matches!(rx.try_recv(), Ok(Event::PreviewTheme(None))));
+}
+
+#[test]
 fn applying_only_edited_fields_preserves_new_tray_state() {
     let mut latest = sample().settings;
     latest.mode = Mode::Movie;

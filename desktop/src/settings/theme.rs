@@ -1,17 +1,21 @@
 use crate::config::ThemeMode;
 use gpui_kit::{
     component::{Theme, ThemeMode as Appearance},
-    px, rgb, App, Window,
+    px, rgb, App, Window, WindowAppearance,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 
-pub(super) fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
-    let appearance = match mode {
+pub(crate) fn resolve(mode: ThemeMode, system: WindowAppearance) -> Appearance {
+    match mode {
         ThemeMode::Dark => Appearance::Dark,
         ThemeMode::Light => Appearance::Light,
-        ThemeMode::System => window.appearance().into(),
-    };
+        ThemeMode::System => system.into(),
+    }
+}
+
+pub(super) fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
+    let appearance = resolve(mode, window.appearance());
     let dark = appearance.is_dark();
     Theme::change(appearance, Some(window), cx);
     Theme::update(cx, |theme| {
@@ -46,6 +50,7 @@ pub(super) fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
             let enabled = i32::from(dark);
             // The HWND is borrowed from this live window. Older Windows versions ignore this hint.
             unsafe {
+                crate::native::appearance::set_window_icon(win.hwnd.get() as _, dark);
                 DwmSetWindowAttribute(
                     win.hwnd.get() as _,
                     DWMWA_USE_IMMERSIVE_DARK_MODE as _,

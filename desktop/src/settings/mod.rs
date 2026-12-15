@@ -1,5 +1,5 @@
 mod fields;
-mod theme;
+pub(crate) mod theme;
 mod view;
 
 use crate::{
@@ -78,7 +78,10 @@ pub fn preview(cx: &mut App) {
             return;
         }
         let mut startup = false;
-        while let Ok(Event::Run(op, Some(reply))) = rx.recv().await {
+        while let Ok(event) = rx.recv().await {
+            let Event::Run(op, Some(reply)) = event else {
+                continue;
+            };
             let result = if let Operation::Apply(edits) = op {
                 snapshot.settings = edits.merge(snapshot.settings);
                 startup = edits.startup.unwrap_or(startup);
@@ -247,6 +250,14 @@ struct Settings {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Drop for Settings {
+    fn drop(&mut self) {
+        if self.edits.theme.is_some() {
+            let _ = self.sender.try_send(Event::PreviewTheme(None));
+        }
+    }
+}
+
 impl Settings {
     fn new(
         snapshot: Snapshot,
@@ -311,6 +322,7 @@ impl Settings {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     this.edits.theme = Some(*value);
                     theme::apply(*value, window, cx);
+                    let _ = this.sender.try_send(Event::PreviewTheme(Some(*value)));
                     this.changed(cx);
                 }
             }),

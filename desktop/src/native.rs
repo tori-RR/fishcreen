@@ -56,8 +56,9 @@ use windows_sys::Win32::{
             PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SWP_NOACTIVATE,
             SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE,
             WM_DISPLAYCHANGE, WM_ENDSESSION, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST,
-            WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+            WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
+            WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+            WS_POPUP,
         },
     },
 };
@@ -67,6 +68,8 @@ const RUN_VALUE: &str = "fishcreen";
 const OVERLAY_MESSAGE: u32 = WM_APP + 17;
 const FOREGROUND_TIMER: usize = 1;
 const FOREGROUND_POLL_MILLISECONDS: u32 = 33;
+
+pub mod appearance;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -421,6 +424,11 @@ unsafe extern "system" fn overlay_proc(
         }
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            // The overlay receives broadcasts even while the settings window is closed.
+            appearance::notify_change();
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
         WM_DISPLAYCHANGE => {
             publish_system_event(window, SystemEvent::DisplayChanged);
             0
@@ -1314,6 +1322,92 @@ mod tests {
     impl Drop for HiddenWindow {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn themed_icon_resources_are_distinct_and_reusable() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, WM_GETICON};
+        let window = HiddenWindow::new();
+        let icon = |dark| unsafe {
+            appearance::set_window_icon(window.0, dark);
+            SendMessageW(window.0, WM_GETICON, ICON_BIG as usize, 0)
+        };
+        let light = icon(false);
+        let dark = icon(true);
+        assert_ne!(light, 0);
+        assert_ne!(dark, 0);
+        assert_ne!(light, dark);
+        assert_eq!(light, icon(false));
+        for dark in [false, true] {
+            tray_icon::Icon::from_resource(appearance::icon_id(dark), None).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "opens native menus on the interactive Windows desktop"]
+    fn popup_menu_tracks_theme_on_the_same_tray() {
+        use std::cell::Cell;
+        use tray_icon::{
+            menu::{ContextMenu, Menu, MenuItem},
+            Icon, TrayIconBuilder,
+        };
+        use windows_sys::Win32::{
+            Graphics::Gdi::{GetDC, GetPixel, ReleaseDC},
+            UI::WindowsAndMessaging::{
+                EndMenu, GetMenuItemRect, TrackPopupMenu, TPM_NONOTIFY, TPM_RETURNCMD,
+            },
+        };
+        thread_local! {
+            static POPUP: Cell<isize> = const { Cell::new(0) };
+            static COLOR: Cell<u32> = const { Cell::new(u32::MAX) };
+        }
+        unsafe extern "system" fn sample(_: HWND, _: u32, timer: usize, _: u32) {
+            unsafe {
+                KillTimer(null_mut(), timer);
+                let mut rect = RECT::default();
+                if GetMenuItemRect(null_mut(), POPUP.get() as _, 0, &mut rect) != 0 {
+                    let dc = GetDC(null_mut());
+                    COLOR.set(GetPixel(dc, rect.right - 12, (rect.top + rect.bottom) / 2));
+                    ReleaseDC(null_mut(), dc);
+                }
+                EndMenu();
+            }
+        }
+        let owner = HiddenWindow::new();
+        let menu = Menu::new();
+        menu.append(&MenuItem::new("fishcreen · 菜单测试", false, None))
+            .unwrap();
+        POPUP.set(menu.hpopupmenu());
+        let tray = TrayIconBuilder::new()
+            .with_icon(Icon::from_resource(1, None).unwrap())
+            .with_menu(Box::new(menu))
+            .with_tooltip("fishcreen · 菜单测试")
+            .build()
+            .unwrap();
+        for dark in [true, false, true] {
+            appearance::set_menu_theme(dark);
+            tray.set_icon(Some(
+                Icon::from_resource(appearance::icon_id(dark), None).unwrap(),
+            ))
+            .unwrap();
+            COLOR.set(u32::MAX);
+            unsafe {
+                assert_ne!(SetTimer(null_mut(), 0, 500, Some(sample)), 0);
+                TrackPopupMenu(
+                    POPUP.get() as _,
+                    TPM_NONOTIFY | TPM_RETURNCMD,
+                    100,
+                    100,
+                    0,
+                    owner.0,
+                    null(),
+                );
+            }
+            let color = COLOR.get();
+            println!("dark={dark}, menu background {color:06x}");
+            assert_ne!(color, u32::MAX);
+            assert_eq!((color & 255) < 128, dark);
         }
     }
 

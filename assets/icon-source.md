@@ -9,7 +9,8 @@ The transparent 512 × 512 canvas contains rounded rectangles, paths, clipping p
 - `fishcreen.svg`: editable source for the window, settings header and tray.
 - `readme-header.svg`: self-contained README lockup, using the same display geometry with reduced canvas padding and a larger wordmark. It does not change the application icon. The wordmark is neutral gray for readability on both light and dark backgrounds.
 - `fishcreen.png`: 512 × 512 RGBA export from the SVG.
-- `fishcreen.ico`: Windows export with 16, 24, 32, 48, 64 and 256 px images, all 32-bit; shared by the EXE, window and tray.
+- `fishcreen.ico` contains the original 16, 24, 32, 48, 64 and 256 px images. Resource 1 supplies the executable icon and the light-theme window and tray icons.
+- `fishcreen-dark.ico` is resource 2 for the dark-theme window and tray. The Rust generator uses the same SVG geometry with a brighter gray secondary screen and rim. The blue display retains the original gradient.
 - `fishcreen-source.png`: original generated raster reference, retained unchanged.
 - `fishcreen-legacy.ico`: earlier icon retained unchanged.
 
@@ -21,7 +22,7 @@ In a Rust MSVC development shell, run:
 .\scripts\build-icons.ps1
 ```
 
-The Rust icons example renders the source with resvg and encodes the Windows icon with ico. Pass `-OutputDirectory` to write a comparison set elsewhere. The header embeds the PNG and the Windows resource embeds the ICO.
+The Rust icons example renders the source with resvg and encodes both Windows icons with ico. Pass `-OutputDirectory` to write a comparison set elsewhere. The header embeds the original PNG.
 
 ## Original raster reference
 

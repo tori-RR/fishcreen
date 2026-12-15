@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, Mode},
+    config::{self, Mode, ThemeMode},
     engine::{Engine, Snapshot},
     native,
     settings::{self, Edits},
@@ -22,6 +22,8 @@ pub const MODES: [(Mode, &str, &str); 4] = [
 pub enum Event {
     Open,
     Refresh,
+    SystemAppearanceChanged,
+    PreviewTheme(Option<ThemeMode>),
     Exit,
     Run(Operation, Option<Sender<Result<(Snapshot, bool), String>>>),
 }
@@ -78,6 +80,13 @@ pub fn start(
     cx: &mut App,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = async_channel::unbounded();
+    let mut preview = None;
+    let mut dark = settings::theme::resolve(
+        engine.snapshot().settings.theme_mode,
+        cx.window_appearance(),
+    )
+    .is_dark();
+    native::appearance::set_menu_theme(dark);
     let menu = Menu::new();
     menu.append(&MenuItem::with_id("settings", "设置…", true, None))?;
     menu.append(&PredefinedMenuItem::separator())?;
@@ -97,7 +106,10 @@ pub fn start(
         &MenuItem::with_id("exit", "退出", true, None),
     ])?;
     let icon = TrayIconBuilder::new()
-        .with_icon(Icon::from_resource(1, None)?)
+        .with_icon(Icon::from_resource(
+            native::appearance::icon_id(dark),
+            None,
+        )?)
         .with_tooltip("fishcreen")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -119,6 +131,10 @@ pub fn start(
         }
     }));
     let commands = tx.clone();
+    let themes = tx.clone();
+    native::appearance::on_change(move || {
+        let _ = themes.try_send(Event::SystemAppearanceChanged);
+    });
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let _ = commands.try_send(menu_event(event.id.as_ref()));
     }));
@@ -129,8 +145,8 @@ pub fn start(
     config::log("fishcreen · GPUI 调光核心已启动");
     // Serialize tray and form writes. Only the event loop touches native menu handles.
     cx.spawn(async move |cx| {
-        let _icon = icon;
         while let Ok(event) = rx.recv().await {
+            let system_changed = matches!(event, Event::SystemAppearanceChanged);
             match event {
                 Event::Open => {
                     if let Err(e) = settings::show(engine.clone(), tx.clone(), cx).await {
@@ -144,12 +160,15 @@ pub fn start(
                     break;
                 }
                 Event::Run(operation, reply) => {
+                    let apply = matches!(operation, Operation::Apply(_));
                     let worker = engine.clone();
                     let result = cx
                         .background_spawn(async move { operation.execute(&worker) })
                         .await;
                     if let Err(e) = &result {
                         config::log_error(e);
+                    } else if apply {
+                        preview = None;
                     }
                     if let Some(reply) = reply {
                         let _ = reply.try_send(result.map(|_| {
@@ -160,9 +179,25 @@ pub fn start(
                         }));
                     }
                 }
-                Event::Refresh => {}
+                Event::PreviewTheme(value) => preview = value,
+                Event::Refresh | Event::SystemAppearanceChanged => {}
             }
             let snapshot = engine.snapshot();
+            let mode = preview.unwrap_or(snapshot.settings.theme_mode);
+            let next =
+                cx.update(|cx| settings::theme::resolve(mode, cx.window_appearance()).is_dark());
+            if system_changed || dark != next {
+                native::appearance::set_menu_theme(next);
+            }
+            if dark != next {
+                match Icon::from_resource(native::appearance::icon_id(next), None)
+                    .map_err(|e| e.to_string())
+                    .and_then(|image| icon.set_icon(Some(image)).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => dark = next,
+                    Err(e) => config::log_error(&format!("更新托盘图标失败：{e}")),
+                }
+            }
             for (mode, item) in &modes {
                 item.set_checked(*mode == snapshot.settings.mode);
             }
