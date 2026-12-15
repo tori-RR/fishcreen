@@ -1,4 +1,5 @@
 mod fields;
+mod scroll;
 pub(crate) mod theme;
 mod view;
 
@@ -247,6 +248,7 @@ struct Settings {
     feedback: Option<&'static str>,
     logo: Arc<Image>,
     focus: FocusHandle,
+    scroll: scroll::SettingsScroll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -390,6 +392,7 @@ impl Settings {
             error: None,
             feedback: None,
             focus,
+            scroll: Default::default(),
             _subscriptions: subscriptions,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,

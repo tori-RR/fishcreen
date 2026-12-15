@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::{
+    base::InteractiveElementExt,
     component::{
         button::{Button, ButtonVariants},
         h_flex,
@@ -418,6 +419,8 @@ impl Render for Settings {
         let compact = window.viewport_size().width < window.rem_size() * 32.;
         let column = || {
             div()
+                // Keep the scroll area's line step independent of the smaller label font.
+                .text_sm()
                 .w_full()
                 .max_w(rems(46.))
                 .mx_auto()
@@ -433,14 +436,27 @@ impl Render for Settings {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .text_sm()
             .child(column().flex_shrink_0().child(self.header(cx)))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(column().child(self.content(compact, cx)))
-                    .overflow_y_scrollbar(),
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .size_full()
+                            .track_scroll(&self.scroll.handle)
+                            .overflow_y_scroll()
+                            .lock_scroll_axis()
+                            .child(
+                                div()
+                                    .min_h_full()
+                                    .on_scroll(cx.listener(Self::scroll_settings))
+                                    .child(column().child(self.content(compact, cx))),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.scroll.handle),
             )
             .child(
                 div()
