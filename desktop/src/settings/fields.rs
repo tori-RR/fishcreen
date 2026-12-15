@@ -78,8 +78,8 @@ pub(super) const FIELDS: [Spec; 11] = [
     Spec {
         field: Idle,
         id: "idle",
-        label: "鼠标无动作后黑屏",
-        min: 5,
+        label: "黑屏等待时间",
+        min: 1,
         max: 300,
         unit: "秒",
     },

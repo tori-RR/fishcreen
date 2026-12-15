@@ -841,13 +841,9 @@ impl Controller {
         let inside = target.bounds.contains(cursor.0, cursor.1);
         let can_dim = target.ddc_brightness == Some(true);
         let profile = self.settings.get_effective_profile();
-        let moved = self.previous_cursor != Some(cursor);
-        if moved {
+        if self.previous_cursor != Some(cursor) {
             self.previous_cursor = Some(cursor);
             self.last_movement = now;
-            if self.settings.mode != Mode::Movie {
-                self.begin_overlay_recovery(now);
-            }
         }
         let outside_ms = if inside {
             self.outside_since = None;
@@ -864,17 +860,21 @@ impl Controller {
         {
             self.transition(intent, false, false);
         }
-        if self.settings.mode == Mode::Movie {
-            if inside {
-                self.begin_overlay_recovery(now);
-            } else if actions.blackout {
-                self.overlay_animation.set_target(1.0, Duration::ZERO, now);
-            }
-        } else if actions.blackout {
-            let duration = profile.close_duration();
-            let threshold = self.last_movement
-                + Duration::from_millis(profile.idle_blackout_milliseconds as u64);
-            self.overlay_animation.set_target(1.0, duration, threshold);
+        // Decide once per sample. Movement on another screen must not
+        // reverse and restart an in-progress leave animation.
+        if actions.blackout {
+            let started =
+                if self.settings.mode == Mode::Movie || (!inside && profile.blackout_on_leave) {
+                    now
+                } else {
+                    self.last_movement
+                        + Duration::from_millis(profile.idle_blackout_milliseconds.into())
+                };
+            self.overlay_animation
+                .set_target(1.0, profile.close_duration(), started);
+        } else {
+            let recovery = Duration::from_millis(profile.blackout_recovery_milliseconds.into());
+            self.overlay_animation.set_target(0.0, recovery, now);
         }
     }
 
@@ -1023,15 +1023,6 @@ impl Controller {
         let _ = self.overlay.hide();
     }
 
-    fn begin_overlay_recovery(&mut self, now: Instant) {
-        let duration = Duration::from_millis(
-            self.settings
-                .get_effective_profile()
-                .blackout_recovery_milliseconds as u64,
-        );
-        self.overlay_animation.set_target(0.0, duration, now);
-    }
-
     fn animate_overlay(&mut self, now: Instant) {
         let frame = self.overlay_animation.tick(now);
         if frame.is_none() && self.opacity <= 0.0 {
@@ -1138,14 +1129,16 @@ fn cursor_actions(
     profile: &Profile,
 ) -> CursorActions {
     let away = !inside && outside_ms >= u64::from(profile.leave_delay_milliseconds);
+    let idle = matches!(settings.mode, Mode::Daily | Mode::Custom)
+        && idle_ms >= u64::from(profile.idle_blackout_milliseconds);
     let blackout = match settings.mode {
         Mode::Off => false,
         Mode::Movie => away,
-        Mode::Daily | Mode::Custom => idle_ms >= u64::from(profile.idle_blackout_milliseconds),
+        Mode::Daily | Mode::Custom => idle || (!inside && profile.blackout_on_leave),
     };
     let brightness = if !settings.hardware_dimming_enabled || settings.mode == Mode::Off {
         None
-    } else if away || blackout {
+    } else if away || idle {
         Some(BrightnessIntent::Dimmed)
     } else if inside {
         Some(BrightnessIntent::Restored)
@@ -1921,6 +1914,67 @@ mod tests {
             cursor_actions(&settings, false, 1499, 0, &profile).brightness,
             None
         );
+    }
+
+    #[test]
+    fn leave_blackout_stays_closed_during_external_movement_and_recovers_on_return() {
+        let settings = AppSettings {
+            target_stable_id: PANEL_A.into(),
+            mode: Mode::Custom,
+            custom_profile: Profile {
+                blackout_on_leave: true,
+                idle_blackout_milliseconds: 1000,
+                blackout_style: crate::config::BlackoutStyle::Blinds,
+                slat_close_milliseconds: 2000,
+                ..Profile::daily()
+            },
+            ..Default::default()
+        };
+        let mut panel = Controller::new(&settings, PANEL_A.into(), 0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        panel.worker = tx;
+        panel.update_monitor(&[Monitor {
+            stable_id: PANEL_A.into(),
+            name: "Test".into(),
+            gdi_name: "DISPLAY1".into(),
+            primary: false,
+            bounds: Rect {
+                left: -100,
+                top: 0,
+                right: 0,
+                bottom: 100,
+            },
+            ddc_brightness: Some(true),
+        }]);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        panel.check_cursor(start, &Ok((-50, 50)), false);
+        panel.check_cursor(at(100), &Ok((0, 50)), false);
+        assert!(panel.overlay_animation.next_deadline().unwrap() < at(200));
+        panel.check_cursor(at(600), &Ok((50, 25)), false);
+        assert_eq!(panel.overlay_animation.tick(at(600)), Some(0.25));
+        panel.check_cursor(at(1100), &Ok((75, 25)), false);
+        assert_eq!(panel.overlay_animation.tick(at(1100)), Some(0.5));
+        assert!(
+            rx.try_recv().is_err(),
+            "early blackout must not bypass the DDC delay"
+        );
+        panel.check_cursor(at(2100), &Ok((90, 25)), false);
+        assert_eq!(panel.overlay_animation.tick(at(2100)), Some(1.));
+        let WorkerCommand::Change(request) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(request.intent, BrightnessIntent::Dimmed);
+        panel.check_cursor(at(2200), &Ok((80, 25)), false);
+        assert!(panel.overlay_animation.next_deadline().is_none());
+        panel.check_cursor(at(2300), &Ok((-10, 25)), false);
+        assert_eq!(panel.overlay_animation.tick(at(2550)), Some(0.5));
+        assert_eq!(panel.overlay_animation.tick(at(2800)), Some(0.));
+        // The idle timer still works when the pointer is on this screen.
+        panel.check_cursor(at(3299), &Ok((-10, 25)), false);
+        assert!(panel.overlay_animation.next_deadline().is_none());
+        panel.check_cursor(at(3300), &Ok((-10, 25)), false);
+        assert_eq!(panel.overlay_animation.tick(at(4300)), Some(0.5));
     }
 
     #[test]

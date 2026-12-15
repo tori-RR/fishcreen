@@ -53,6 +53,7 @@ impl BlackoutStyle {
 pub struct Profile {
     pub leave_delay_milliseconds: u32,
     pub idle_blackout_milliseconds: u32,
+    pub blackout_on_leave: bool,
     pub blackout_recovery_milliseconds: u32,
     pub brightness_recovery_milliseconds: u32,
     pub brightness_recovery_frames: u32,
@@ -78,6 +79,7 @@ impl Profile {
         Self {
             leave_delay_milliseconds: 1500,
             idle_blackout_milliseconds: 30_000,
+            blackout_on_leave: false,
             blackout_recovery_milliseconds: 500,
             brightness_recovery_milliseconds: 500,
             brightness_recovery_frames: 5,
@@ -102,7 +104,7 @@ impl Profile {
 
     pub fn normalize(&mut self) {
         self.leave_delay_milliseconds = self.leave_delay_milliseconds.clamp(500, 10_000);
-        self.idle_blackout_milliseconds = self.idle_blackout_milliseconds.clamp(5000, 300_000);
+        self.idle_blackout_milliseconds = self.idle_blackout_milliseconds.clamp(1000, 300_000);
         self.blackout_recovery_milliseconds = self.blackout_recovery_milliseconds.clamp(100, 5000);
         if matches!(
             self.blackout_style,
@@ -339,6 +341,9 @@ fn parse_settings(text: &str) -> AppSettings {
         "CustomIdleBlackoutMilliseconds",
         "IdleBlackoutMilliseconds"
     );
+    if let Some(value) = get(&["CustomBlackoutOnLeave"]).and_then(parse_bool) {
+        p.blackout_on_leave = value;
+    }
     number!(
         blackout_recovery_milliseconds,
         "CustomBlackoutRecoveryMilliseconds"
@@ -435,6 +440,7 @@ fn settings_text(settings: &AppSettings) -> String {
             "HardwareDimmingEnabled={}\r\nShowActiveWindow={}\r\n",
             "ShowWhitelistedApps={}\r\nAppWhitelist={}\r\n",
             "CustomLeaveDelayMilliseconds={}\r\nCustomIdleBlackoutMilliseconds={}\r\n",
+            "CustomBlackoutOnLeave={}\r\n",
             "CustomBlackoutRecoveryMilliseconds={}\r\nCustomBrightnessRecoveryMilliseconds={}\r\n",
             "CustomBrightnessRecoveryFrames={}\r\nCustomBrightnessFadeDurationMilliseconds={}\r\n",
             "CustomBrightnessFadeEnabled={}\r\nCustomBlackoutFadeEnabled={}\r\n",
@@ -457,6 +463,7 @@ fn settings_text(settings: &AppSettings) -> String {
         serde_json::to_string(&settings.app_whitelist).expect("string list is JSON serializable"),
         p.leave_delay_milliseconds,
         p.idle_blackout_milliseconds,
+        p.blackout_on_leave,
         p.blackout_recovery_milliseconds,
         p.brightness_recovery_milliseconds,
         p.brightness_recovery_frames,
@@ -569,6 +576,26 @@ mod tests {
         settings.replace_presets(vec![]);
         assert_eq!(settings.selected_preset, None);
         assert_eq!(settings.get_effective_profile().slat_count, 31);
+        assert_eq!(parse_settings(&settings_text(&settings)), settings);
+    }
+
+    #[test]
+    fn leave_blackout_is_opt_in_and_one_second_survives_settings_and_presets() {
+        let old = parse_settings("Mode=Custom\nCustomIdleBlackoutMilliseconds=5000\n");
+        assert!(!old.custom_profile.blackout_on_leave);
+        assert_eq!(old.custom_profile.idle_blackout_milliseconds, 5000);
+        let mut settings = parse_settings(
+            "Mode=Custom\nCustomIdleBlackoutMilliseconds=250\nCustomBlackoutOnLeave=True\n",
+        );
+        assert_eq!(settings.custom_profile.idle_blackout_milliseconds, 1000);
+        assert!(settings.custom_profile.blackout_on_leave);
+        settings.presets.push(Preset {
+            id: 1,
+            name: "离屏".into(),
+            mode: Mode::Custom,
+            profile: settings.custom_profile.clone(),
+        });
+        settings.selected_preset = Some(1);
         assert_eq!(parse_settings(&settings_text(&settings)), settings);
     }
 

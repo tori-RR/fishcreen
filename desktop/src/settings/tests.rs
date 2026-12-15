@@ -483,6 +483,40 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn one_second_wait_and_leave_switch_apply_without_hardware_dimming(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let handle = cx.open_window(size(px(572.), px(1800.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        Root::new(content, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("hardware-dimming", cx);
+        let toggle = window.find("blackout-on-leave");
+        assert_eq!(toggle.checked(), Some(false));
+        assert!(window.find("idle").bounds().bottom() < toggle.bounds().top());
+        assert!(toggle.bounds().bottom() < window.find("uncover").bounds().top());
+        window.click("blackout-on-leave", cx);
+        assert_eq!(window.find("blackout-on-leave").checked(), Some(true));
+        window.click("idle", cx);
+        window.press("ctrl-a", cx);
+        window.input("1", cx);
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), _) = rx.try_recv().unwrap() else {
+        panic!("expected settings")
+    };
+    let settings = edits.merge(sample().settings);
+    assert_eq!(settings.mode, Mode::Custom);
+    assert!(!settings.hardware_dimming_enabled);
+    let profile = settings.get_effective_profile();
+    assert_eq!(profile.idle_blackout_milliseconds, 1000);
+    assert!(profile.blackout_on_leave);
+}
+
+#[gpui_kit::test]
 fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     use super::BlackoutStyle;
     cx.update(gpui_kit::init);

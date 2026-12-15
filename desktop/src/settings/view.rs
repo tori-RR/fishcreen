@@ -610,6 +610,16 @@ impl Settings {
             .child({
                 let mut rows = vec![
                     number(Field::Idle),
+                    toggle(
+                        "blackout-on-leave",
+                        "失焦生效",
+                        p.blackout_on_leave,
+                        |this, enabled, window, cx| {
+                            let mut profile = Self::profile(&this.draft());
+                            profile.blackout_on_leave = enabled;
+                            this.custom(profile, window, cx);
+                        },
+                    ),
                     number(Field::Uncover),
                     row(
                         "熄屏样式",
