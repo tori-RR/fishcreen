@@ -50,17 +50,18 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
             GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
-            GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, KillTimer, PostQuitMessage, PostThreadMessageW,
+            GetMessageW, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+            IsIconic, IsWindow, IsWindowVisible, KillTimer, PostQuitMessage, PostThreadMessageW,
             RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
             ShowWindow, TranslateMessage, CREATESTRUCTW, DBT_DEVNODES_CHANGED,
-            EDD_GET_DEVICE_INTERFACE_NAME, GA_ROOT, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST,
-            LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, PBT_APMRESUMEAUTOMATIC,
-            PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
-            WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_ENDSESSION,
-            WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-            WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+            EDD_GET_DEVICE_INTERFACE_NAME, GA_ROOT, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV,
+            HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG,
+            PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE,
+            WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_MOUSEACTIVATE,
+            WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
+            WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
@@ -68,8 +69,9 @@ use windows_sys::Win32::{
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "fishcreen";
 const OVERLAY_MESSAGE: u32 = WM_APP + 17;
-const FOREGROUND_TIMER: usize = 1;
+const COVERAGE_TIMER: usize = 1;
 const FOREGROUND_POLL_MILLISECONDS: u32 = 33;
+const COVERAGE_POLL_MILLISECONDS: u32 = 100;
 
 pub mod appearance;
 pub mod apps;
@@ -634,19 +636,10 @@ impl WindowPolicy {
                 .collect();
         }
 
-        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
-            // EnumWindows calls synchronously, from front to back.
-            unsafe { &mut *(data as *mut Vec<HWND>) }.push(hwnd);
-            1
-        }
-        let mut windows: Vec<HWND> = Vec::new();
-        if unsafe { EnumWindows(Some(collect), (&mut windows as *mut Vec<HWND>) as LPARAM) } == 0 {
-            return Vec::new();
-        }
         let mut matches = HashMap::new();
         let mut buffer = vec![0; 32768];
         let mut layers = Vec::new();
-        for window in windows {
+        for window in windows_above(null_mut()) {
             let Some(rect) = visible_frame(window, overlay, bounds) else {
                 continue;
             };
@@ -668,6 +661,56 @@ impl WindowPolicy {
         }
         layers
     }
+}
+
+// Pass a null stop handle for the full desktop (whitelist clipping).
+fn windows_above(stop: HWND) -> Vec<HWND> {
+    struct Scan {
+        stop: HWND,
+        windows: Vec<HWND>,
+    }
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+        // EnumWindows calls synchronously, from front to back.
+        let scan = unsafe { &mut *(data as *mut Scan) };
+        if hwnd == scan.stop {
+            scan.stop = null_mut();
+            return 0;
+        }
+        scan.windows.push(hwnd);
+        1
+    }
+    let mut scan = Scan {
+        stop,
+        windows: Vec::new(),
+    };
+    let completed = unsafe { EnumWindows(Some(collect), (&mut scan as *mut Scan) as LPARAM) } != 0;
+    if (stop.is_null() && !completed) || !scan.stop.is_null() {
+        return Vec::new();
+    }
+    scan.windows
+}
+
+// The cached bounds only describe geometry. The overlay may lose WS_EX_TOPMOST
+// or fall behind a newer topmost window without any change to its bounds.
+fn maintain_z_order(window: HWND, bounds: &Rect) -> Result<(), String> {
+    let topmost = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize != 0;
+    if topmost {
+        if unsafe { GetWindow(window, GW_HWNDPREV) }.is_null() {
+            return Ok(());
+        }
+        // Include taskbars and tool windows, but leave other displays alone.
+        if !windows_above(window)
+            .into_iter()
+            .any(|other| visible_frame(other, window, bounds).is_some())
+        {
+            return Ok(());
+        }
+    }
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+    if unsafe { SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, flags) } == 0 {
+        return Err(win_error("恢复黑幕置顶失败"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -789,7 +832,7 @@ impl OverlayCoverage {
 
     fn stop_tracking(&mut self, window: HWND) {
         if self.tracking {
-            unsafe { KillTimer(window, FOREGROUND_TIMER) };
+            unsafe { KillTimer(window, COVERAGE_TIMER) };
             self.tracking = false;
         }
     }
@@ -844,7 +887,13 @@ impl OverlayCoverage {
     }
 
     fn tick(&mut self, window: HWND) {
-        match self.refresh_region(window, true) {
+        // A queued timer message may arrive after hide() has cancelled it.
+        let Some(bounds) = self.bounds.as_ref() else {
+            return;
+        };
+        let order = maintain_z_order(window, bounds);
+        let region = self.refresh_region(window, self.policy.tracking());
+        match region.and(order) {
             Ok(()) => self.last_refresh_error = None,
             Err(error) => {
                 if !self.region_current {
@@ -890,21 +939,20 @@ fn cover_window(
     }
     let scan = moved || coverage.policy != policy;
     coverage.policy = policy;
-    if !coverage.policy.tracking() {
-        coverage.stop_tracking(window);
-    }
     if let Err(error) = coverage.refresh_region(window, scan) {
         coverage.hide(window);
         return Err(error);
     }
-    if coverage.policy.tracking() && !coverage.tracking {
+    // A stationary, fully opaque overlay receives no further animation frames.
+    // Keep checking its Z order even when both window exceptions are disabled.
+    if !coverage.tracking {
         let interval = if coverage.policy.active {
             FOREGROUND_POLL_MILLISECONDS
         } else {
-            100
+            COVERAGE_POLL_MILLISECONDS
         };
-        if unsafe { SetTimer(window, FOREGROUND_TIMER, interval, None) } == 0 {
-            let error = win_error("启动窗口跟踪失败");
+        if unsafe { SetTimer(window, COVERAGE_TIMER, interval, None) } == 0 {
+            let error = win_error("启动黑幕覆盖检查失败");
             let _ = coverage.clear_region(window);
             coverage.hide(window);
             return Err(error);
@@ -969,7 +1017,7 @@ fn overlay_thread(
     let mut event_sender = Box::new(system_events);
     let window = unsafe {
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
             class_name.as_ptr(),
             title.as_ptr(),
             WS_POPUP,
@@ -1020,7 +1068,7 @@ fn overlay_thread(
             }
         } else if message.hwnd == window
             && message.message == WM_TIMER
-            && message.wParam == FOREGROUND_TIMER
+            && message.wParam == COVERAGE_TIMER
         {
             coverage.tick(window);
         } else {
@@ -1563,6 +1611,120 @@ mod tests {
     }
 
     #[test]
+    fn idle_overlay_recovers_from_demotion_and_late_topmost_windows() {
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumThreadWindows, GetSystemMetrics, GetWindow, GWL_EXSTYLE, GW_HWNDPREV,
+            HWND_NOTOPMOST, SM_XVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+        };
+        // Only touch the window owned by this test's overlay thread, even
+        // when the installed application is running on the same desktop.
+        unsafe extern "system" fn find(window: HWND, data: LPARAM) -> i32 {
+            let mut class = [0; 128];
+            unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+            if from_wide(&class) == "FishcreenRustOverlayWindow" {
+                unsafe { *(data as *mut HWND) = window };
+                return 0;
+            }
+            1
+        }
+        let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } - 3500;
+        let bounds = Rect {
+            left,
+            top: 0,
+            right: left + 640,
+            bottom: 480,
+        };
+        let overlay = Overlay::new().unwrap();
+        overlay
+            .cover(
+                bounds,
+                OverlayFrame::new(crate::config::BlackoutStyle::Instant, 255),
+                WindowPolicy::default(),
+            )
+            .unwrap();
+        let mut window: HWND = null_mut();
+        unsafe {
+            EnumThreadWindows(
+                overlay.thread_id,
+                Some(find),
+                (&mut window as *mut HWND) as LPARAM,
+            )
+        };
+        assert!(!window.is_null());
+        let topmost =
+            || unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 };
+        let wait_for = |ready: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ready() && start.elapsed() < Duration::from_secs(1) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            ready()
+        };
+        assert!(topmost());
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        assert_ne!(
+            unsafe { SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, flags) },
+            0
+        );
+        assert!(
+            wait_for(&topmost),
+            "idle overlay stayed below ordinary windows"
+        );
+
+        let popup = HiddenWindow::new();
+        let popup_above = || {
+            let mut other = window;
+            for _ in 0..1024 {
+                other = unsafe { GetWindow(other, GW_HWNDPREV) };
+                if other.is_null() || other == popup.0 {
+                    return other == popup.0;
+                }
+            }
+            panic!("unstable Z order");
+        };
+        // A widget on another screen must not cause a Z-order fight.
+        assert_ne!(
+            unsafe {
+                SetWindowPos(
+                    popup.0,
+                    HWND_TOPMOST,
+                    left + 700,
+                    20,
+                    200,
+                    120,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            },
+            0
+        );
+        thread::sleep(Duration::from_millis(250));
+        assert!(popup_above());
+        assert_ne!(
+            unsafe {
+                SetWindowPos(
+                    popup.0,
+                    HWND_TOPMOST,
+                    left + 20,
+                    20,
+                    200,
+                    120,
+                    SWP_NOACTIVATE,
+                )
+            },
+            0
+        );
+        assert!(
+            wait_for(&|| !popup_above()),
+            "late popup stayed above the blackout"
+        );
+        assert_ne!(unsafe { IsWindowVisible(popup.0) }, 0);
+        assert_ne!(unsafe { GetForegroundWindow() }, window);
+        overlay.hide().unwrap();
+        assert_eq!(unsafe { IsWindowVisible(window) }, 0);
+    }
+
+    #[test]
     fn whitelist_tracks_multiple_nonactivated_windows_offscreen() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN};
         let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } - 1500;
@@ -1917,21 +2079,15 @@ mod tests {
         assert!(coverage.layers.is_empty());
 
         assert_ne!(
-            unsafe {
-                SetTimer(
-                    window.0,
-                    FOREGROUND_TIMER,
-                    FOREGROUND_POLL_MILLISECONDS,
-                    None,
-                )
-            },
+            unsafe { SetTimer(window.0, COVERAGE_TIMER, FOREGROUND_POLL_MILLISECONDS, None,) },
             0
         );
         coverage.tracking = true;
         coverage.hide(window.0);
+        coverage.tick(window.0);
         assert!(!coverage.tracking);
         assert!(coverage.bounds.is_none());
-        assert_eq!(unsafe { KillTimer(window.0, FOREGROUND_TIMER) }, 0);
+        assert_eq!(unsafe { KillTimer(window.0, COVERAGE_TIMER) }, 0);
         assert_eq!(unsafe { IsWindowVisible(window.0) }, 0);
         assert_eq!(unsafe { GetForegroundWindow() }, foreground_before);
     }

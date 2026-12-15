@@ -31,6 +31,10 @@ cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
 
 单独开启「显示白名单应用窗口」，刷新并搜索当前进程，添加一个有两个窗口的应用。应用设置后切到其他程序，确认两个窗口仍然可见，挡在前面的非名单窗口仍受黑幕覆盖。再开启活跃应用开关，确认前台窗口也可见。关闭白名单并保存后重开，确认名单保留。移除应用后确认其后台窗口恢复遮盖。
 
+关闭两个窗口开关，等副屏完全变黑后，用键盘切换前台窗口，或让置顶小组件出现在副屏。检查任务栏和应用窗口是否持续露出，确认黑幕恢复置顶时焦点仍在原应用。鼠标唤醒后，检查窗口是否恢复正常显示。
+
+自动化测试 `idle_overlay_recovers_from_demotion_and_late_topmost_windows` 在桌面范围外启动真实黑幕，分别模拟取消置顶、其他屏幕的置顶小窗和移入黑幕的置顶小窗。测试期间没有新的动画帧，覆盖检查由黑幕线程独立执行。
+
 ## Windows 窗口显示与帧唤醒补丁
 
 `desktop/vendor/gpui-fast-windows` 来自 crates.io 的 0.1.23 发布包，省略包内 Cargo.lock，保留原许可。发布包 SHA-256 为 `990758fb623aff96f8d097d103cd41e6ad1c6538ae9399c8d3346b0b99a703ab`。
