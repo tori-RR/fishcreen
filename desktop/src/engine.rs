@@ -1,3 +1,5 @@
+mod ddc;
+
 use crate::{
     brightness_transition::{run_transition, RealClock, TimingPolicy},
     config::{self, AppSettings, Mode, Profile},
@@ -100,6 +102,7 @@ enum WorkerCommand {
 struct Feedback {
     generation: u64,
     intent: BrightnessIntent,
+    ddc_failure: Option<ddc::Failure>,
     outcome: Result<bool, String>,
     recovery_requires_confirmation: Option<String>,
     confirmation_reply: Option<Sender<Result<(), String>>>,
@@ -224,6 +227,7 @@ impl Drop for Engine {
 // cancellation, retries and durable original brightness belong to one panel.
 struct Runtime {
     panels: Vec<Controller>,
+    probes: ddc::Probes,
     shared: Arc<Mutex<Snapshot>>,
     next_cursor_check: Instant,
     next_monitor_refresh: Instant,
@@ -258,6 +262,7 @@ impl Runtime {
         let now = Instant::now();
         let mut runtime = Self {
             panels,
+            probes: ddc::Probes::default(),
             shared,
             next_cursor_check: now,
             next_monitor_refresh: now,
@@ -305,14 +310,27 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings = settings;
-        self.refresh_monitors();
+        self.refresh_monitors(false);
         self.publish();
         Ok(())
     }
 
-    fn refresh_monitors(&mut self) {
+    fn refresh_monitors(&mut self, settings_opened: bool) {
         let delay = match native::enumerate_monitors() {
-            Ok(monitors) => {
+            Ok(mut monitors) => {
+                let enabled = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .settings
+                    .hardware_dimming_enabled;
+                self.probes
+                    .refresh(&mut monitors, enabled, settings_opened, |id| {
+                        self.panels.iter().any(|panel| {
+                            panel.id.eq_ignore_ascii_case(id)
+                                && (panel.operation_pending || panel.may_need_restore)
+                        })
+                    });
                 for panel in &mut self.panels {
                     panel.update_monitor(&monitors);
                 }
@@ -392,12 +410,26 @@ impl Runtime {
     fn run(mut self, commands: Receiver<Command>) {
         let mut shutdown_reply = None;
         loop {
+            let mut ddc_changed = self.probes.poll();
             for panel in &mut self.panels {
                 panel.poll_events(&mut self.next_monitor_refresh);
+                if let Some(failure) = panel.ddc_failure.take() {
+                    self.probes.failed(&panel.id, failure);
+                    ddc_changed = true;
+                }
             }
             self.panels.retain(|p| p.active || p.may_need_restore);
             if Instant::now() >= self.next_monitor_refresh {
-                self.refresh_monitors();
+                self.refresh_monitors(false);
+            } else if ddc_changed {
+                let mut snapshot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                for monitor in snapshot
+                    .monitors
+                    .iter_mut()
+                    .chain(self.panels.iter_mut().filter_map(|p| p.monitor.as_mut()))
+                {
+                    monitor.ddc_brightness = self.probes.status(&monitor.stable_id);
+                }
             }
             let now = Instant::now();
             if now >= self.next_cursor_check {
@@ -460,7 +492,7 @@ impl Runtime {
                         let _ = reply.send(Err("没有待确认的旧亮度恢复记录".into()));
                     }
                 }
-                Ok(Command::Refresh) => self.refresh_monitors(),
+                Ok(Command::Refresh) => self.refresh_monitors(true),
                 Ok(Command::Shutdown(reply)) => {
                     shutdown_reply = Some(reply);
                     break;
@@ -503,6 +535,7 @@ struct Controller {
     active: bool,
     monitor: Option<Monitor>,
     dimmed: bool,
+    ddc_failure: Option<ddc::Failure>,
     recovery_requires_confirmation: Option<String>,
     status: String,
     error: bool,
@@ -548,6 +581,7 @@ impl Controller {
             id,
             monitor: None,
             dimmed: false,
+            ddc_failure: None,
             recovery_requires_confirmation: None,
             status: mode_status(settings.mode).to_owned(),
             error: false,
@@ -585,6 +619,15 @@ impl Controller {
     fn poll_events(&mut self, next_monitor_refresh: &mut Instant) {
         while let Ok(feedback) = self.feedback.try_recv() {
             self.receive_feedback(feedback);
+            if !self.may_need_restore
+                && self
+                    .monitor
+                    .as_ref()
+                    .is_some_and(|m| m.ddc_brightness.is_none())
+            {
+                // The first probe may have been deferred during startup recovery.
+                *next_monitor_refresh = Instant::now();
+            }
         }
         let events: Vec<_> = self
             .system_events
@@ -716,6 +759,7 @@ impl Controller {
             return;
         };
         let inside = target.bounds.contains(cursor.0, cursor.1);
+        let can_dim = target.ddc_brightness == Some(true);
         let profile = self.settings.get_effective_profile();
         let moved = self.previous_cursor != Some(cursor);
         if moved {
@@ -734,7 +778,10 @@ impl Controller {
         };
         let idle_ms = now.duration_since(self.last_movement).as_millis() as u64;
         let actions = cursor_actions(&self.settings, inside, outside_ms, idle_ms, &profile);
-        if let Some(intent) = actions.brightness.filter(|_| !blocked) {
+        if let Some(intent) = actions
+            .brightness
+            .filter(|&intent| !blocked && (can_dim || intent == BrightnessIntent::Restored))
+        {
             self.transition(intent, false, false);
         }
         if self.settings.mode == Mode::Movie {
@@ -803,6 +850,13 @@ impl Controller {
         }
         self.operation_pending = false;
         self.confirming_recovery = false;
+        if let Some(failure) = feedback.ddc_failure {
+            // A monitor can report a valid range and still reject writes.
+            // Stop new dim attempts, but preserve any outstanding recovery.
+            self.ddc_failure = Some(failure);
+            self.transition(BrightnessIntent::Restored, true, true);
+            return;
+        }
         let confirmation_result = match &feedback.outcome {
             Ok(true) => Ok(()),
             Ok(false) => Err("确认恢复已取消，未完成的恢复记录仍保留".into()),
@@ -1268,13 +1322,21 @@ fn brightness_worker(
                 if generation.load(Ordering::Acquire) != request.generation {
                     continue;
                 }
-                let outcome = brightness_operation(slot, &request, &mut original, &generation);
+                let mut ddc_failure = None;
+                let outcome = brightness_operation(
+                    slot,
+                    &request,
+                    &mut original,
+                    &generation,
+                    &mut ddc_failure,
+                );
                 if let Err(error) = &outcome {
                     config::log_error(&format!("DDC 操作失败：{error}"));
                 }
                 let _ = feedback.send(Feedback {
                     generation: request.generation,
                     intent: request.intent,
+                    ddc_failure,
                     outcome,
                     recovery_requires_confirmation: original
                         .as_ref()
@@ -1295,6 +1357,7 @@ fn brightness_worker(
                 let _ = feedback.send(Feedback {
                     generation: expected,
                     intent: BrightnessIntent::Restored,
+                    ddc_failure: None,
                     outcome,
                     recovery_requires_confirmation: original
                         .as_ref()
@@ -1321,6 +1384,7 @@ fn brightness_operation(
     request: &BrightnessRequest,
     original: &mut Option<Recovery>,
     generation: &AtomicU64,
+    ddc_failure: &mut Option<ddc::Failure>,
 ) -> Result<bool, String> {
     let cancel = Some((generation, request.generation));
     if request.intent == BrightnessIntent::Restored {
@@ -1349,8 +1413,11 @@ fn brightness_operation(
     if cancelled(cancel) {
         return Ok(false);
     }
-    let handle = BrightnessHandle::open(&request.target)?;
-    let brightness = handle.read()?;
+    let handle = BrightnessHandle::open(&request.target)
+        .inspect_err(|_| *ddc_failure = Some(ddc::Failure::Read))?;
+    let brightness = handle
+        .read()
+        .inspect_err(|_| *ddc_failure = Some(ddc::Failure::Read))?;
     if original.is_none() {
         let record = Recovery {
             version: 2,
@@ -1380,6 +1447,7 @@ fn brightness_operation(
         TimingPolicy::PreserveSteps,
         cancel,
     )
+    .inspect_err(|_| *ddc_failure = Some(ddc::Failure::Write))
 }
 
 fn restore_original(
@@ -1775,9 +1843,52 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_and_unchecked_panels_still_black_out_and_restore_safely() {
+        let settings = AppSettings {
+            target_stable_id: PANEL_A.into(),
+            ..Default::default()
+        };
+        let mut panel = Controller::new(&settings, PANEL_A.into(), 0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        panel.worker = tx;
+        let mut monitor = Monitor {
+            stable_id: PANEL_A.into(),
+            name: "Test".into(),
+            gdi_name: "DISPLAY1".into(),
+            primary: false,
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 100,
+            },
+            ddc_brightness: None,
+        };
+        for status in [None, Some(false)] {
+            monitor.ddc_brightness = status;
+            panel.update_monitor(std::slice::from_ref(&monitor));
+            let start = Instant::now();
+            let idle = start + Duration::from_secs(36);
+            panel.check_cursor(start, &Ok((-50, 50)), false);
+            panel.check_cursor(idle, &Ok((-50, 50)), false);
+            assert_eq!(panel.overlay_animation.tick(idle), Some(1.));
+            assert!(rx.try_recv().is_err());
+            panel.restore();
+            assert!(rx.try_recv().is_err());
+        }
+        panel.may_need_restore = true;
+        panel.restore();
+        let WorkerCommand::Change(request) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(request.intent, BrightnessIntent::Restored);
+    }
+
+    #[test]
     fn four_panels_track_the_cursor_and_restore_independently() {
         let monitors: Vec<_> = (0..4)
             .map(|i| Monitor {
+                ddc_brightness: Some(true),
                 stable_id: PANEL_A.replace("INSTANCE_A", &format!("INSTANCE_{i}")),
                 name: "identical panels".into(),
                 gdi_name: format!("DISPLAY{i}"),

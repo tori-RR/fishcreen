@@ -14,7 +14,7 @@ use engine::Engine;
 use gpui_kit::QuitMode;
 
 // The default GPUI Kit bundle contains the component icons only.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Crosshair]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Crosshair, Cpu]);
 struct AppAssets;
 impl gpui_kit::AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
@@ -142,9 +142,9 @@ mod command_tests {
     use super::*;
 
     #[test]
-    fn picker_and_refresh_icons_are_bundled() {
+    fn picker_refresh_and_cpu_icons_are_bundled() {
         use gpui_kit::{assets::IconName, AssetSource};
-        for icon in [IconName::Crosshair, IconName::RotateCw] {
+        for icon in [IconName::Crosshair, IconName::RotateCw, IconName::Cpu] {
             let data = AppAssets.load(&icon.path()).unwrap().unwrap();
             assert!(!data.is_empty());
         }

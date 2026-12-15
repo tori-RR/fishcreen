@@ -119,6 +119,9 @@ impl Rect {
 #[serde(rename_all = "camelCase")]
 pub struct Monitor {
     pub stable_id: String,
+    /// None until a background brightness read has completed.
+    #[serde(default)]
+    pub ddc_brightness: Option<bool>,
     pub name: String,
     pub gdi_name: String,
     pub bounds: Rect,
@@ -180,15 +183,8 @@ unsafe extern "system" fn collect_monitor(
         return 1;
     }
 
-    // Active virtual desktops have no physical panel to dim. Keep them out of
-    // the picker, and never substitute an arbitrary monitor for a missing ID.
-    let mut physical_count = 0;
-    if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(handle, &mut physical_count) } == 0
-        || physical_count == 0
-    {
-        return 1;
-    }
-
+    // A display with a stable identity can still use the overlay when Windows
+    // cannot open a physical monitor. Only BrightnessHandle needs that handle.
     let interface_id = from_wide(&device.DeviceID);
     if !is_concrete_monitor_id(&interface_id) {
         // A model or GDI label is not enough evidence to identify a physical panel.
@@ -211,6 +207,7 @@ unsafe extern "system" fn collect_monitor(
     monitors.push(ActiveMonitor {
         monitor: Monitor {
             stable_id: interface_id.clone(),
+            ddc_brightness: None,
             name,
             gdi_name,
             bounds: Rect {
@@ -291,6 +288,12 @@ pub struct Brightness {
     pub maximum: u32,
 }
 
+impl Brightness {
+    fn usable(&self) -> bool {
+        self.minimum < self.maximum && (self.minimum..=self.maximum).contains(&self.current)
+    }
+}
+
 pub struct BrightnessHandle {
     physical: Vec<PHYSICAL_MONITOR>,
     target_id: String,
@@ -364,6 +367,9 @@ impl BrightnessHandle {
         } == 0
         {
             return Err(win_error("读取硬件亮度失败，请检查显示器的 DDC/CI 设置"));
+        }
+        if !value.usable() {
+            return Err("显示器返回的亮度范围无效".into());
         }
         Ok(value)
     }
@@ -1339,6 +1345,7 @@ mod tests {
         ActiveMonitor {
             monitor: Monitor {
                 stable_id: identity.into(),
+                ddc_brightness: None,
                 name: "Dell S2417DG".into(),
                 gdi_name: "DISPLAY1".into(),
                 bounds: Rect {
@@ -1353,6 +1360,24 @@ mod tests {
             interface_id: identity.into(),
             model_id: "DELA0E7".into(),
         }
+    }
+
+    #[test]
+    fn brightness_probe_accepts_endpoints_but_rejects_invalid_ranges() {
+        let valid = |minimum, current, maximum| {
+            Brightness {
+                minimum,
+                current,
+                maximum,
+            }
+            .usable()
+        };
+        assert!(valid(0, 0, 100));
+        assert!(valid(5, 100, 100));
+        assert!(!valid(0, 0, 0));
+        assert!(!valid(10, 5, 100));
+        assert!(!valid(10, 110, 100));
+        assert!(!valid(100, 50, 1));
     }
 
     #[test]

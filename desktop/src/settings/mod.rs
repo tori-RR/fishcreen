@@ -46,6 +46,7 @@ fn sample() -> Snapshot {
         },
         monitors: vec![Monitor {
             stable_id: "sample".into(),
+            ddc_brightness: Some(true),
             name: "Dell S2417DG".into(),
             gdi_name: "DISPLAY2".into(),
             bounds: native::Rect {
@@ -59,6 +60,7 @@ fn sample() -> Snapshot {
         .into_iter()
         .chain((1..=3).map(|i| Monitor {
             stable_id: format!("sample-{i}"),
+            ddc_brightness: Some(i == 2),
             name: format!("显示器 {}", i + 1),
             gdi_name: format!("DISPLAY{}", i + 1),
             bounds: native::Rect {
@@ -238,20 +240,52 @@ fn process_choices(mut apps: Vec<(String, u32)>) -> ProcessChoices {
     )
 }
 
-fn picker<T: Clone + PartialEq + 'static>(
-    choices: Vec<Choice<T>>,
-    selected: &T,
+fn picker<T: SelectItem + 'static>(
+    choices: Vec<T>,
+    selected: &T::Value,
     window: &mut Window,
     cx: &mut App,
-) -> Picker<T> {
+) -> Entity<SelectState<Vec<T>>> {
     let index = choices
         .iter()
-        .position(|c| &c.0 == selected)
+        .position(|c| c.value() == selected)
         .map(component::IndexPath::new);
     cx.new(|cx| SelectState::new(choices, index, window, cx).searchable(false))
 }
 
-fn targets(monitors: &[Monitor], target: &str) -> Vec<Choice<String>> {
+#[derive(Clone, IntoElement)]
+struct ScreenChoice {
+    id: String,
+    label: SharedString,
+    ddc: Option<bool>,
+}
+
+impl SelectItem for ScreenChoice {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        let status = match self.ddc {
+            Some(true) => "DDC 可用",
+            Some(false) => "DDC 不可用",
+            None => "DDC 未确认",
+        };
+        format!("{} · {status}", self.label).into()
+    }
+
+    fn value(&self) -> &String {
+        &self.id
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(self.clone().into_any_element())
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.clone()
+    }
+}
+
+fn targets(monitors: &[Monitor], target: &str) -> Vec<ScreenChoice> {
     let mut choices: Vec<_> = monitors
         .iter()
         .map(|m| {
@@ -262,16 +296,24 @@ fn targets(monitors: &[Monitor], target: &str) -> Vec<Choice<String>> {
             if m.primary {
                 label.push_str("（主屏）");
             }
-            Choice(m.stable_id.clone(), label.into())
+            ScreenChoice {
+                id: m.stable_id.clone(),
+                label: label.into(),
+                ddc: m.ddc_brightness,
+            }
         })
         .collect();
     if let Some(choice) = choices
         .iter_mut()
-        .find(|c| c.0.eq_ignore_ascii_case(target))
+        .find(|c| c.id.eq_ignore_ascii_case(target))
     {
-        choice.0 = target.to_owned();
+        choice.id = target.to_owned();
     } else {
-        choices.push(Choice(target.into(), "未连接或需重新绑定".into()));
+        choices.push(ScreenChoice {
+            id: target.into(),
+            label: "未连接或需重新绑定".into(),
+            ddc: None,
+        });
     }
     choices
 }
@@ -287,7 +329,7 @@ struct Settings {
     snapshot: Snapshot,
     startup: bool,
     edits: Edits,
-    screens: Vec<(Picker<String>, Subscription)>,
+    screens: Vec<(Entity<SelectState<Vec<ScreenChoice>>>, Subscription)>,
     advanced: bool,
     mode: Picker<Mode>,
     blackout_style: Picker<BlackoutStyle>,

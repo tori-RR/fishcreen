@@ -12,6 +12,25 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 
+impl RenderOnce for ScreenChoice {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let color = if self.ddc == Some(true) {
+            cx.theme().success
+        } else {
+            cx.theme().muted_foreground
+        };
+        h_flex()
+            .min_w_0()
+            .gap_2()
+            .child(
+                Icon::new(gpui_kit::assets::IconName::Cpu)
+                    .small()
+                    .text_color(color),
+            )
+            .child(div().min_w_0().truncate().child(self.label))
+    }
+}
+
 fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .text_xs()
