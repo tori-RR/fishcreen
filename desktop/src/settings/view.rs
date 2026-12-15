@@ -495,9 +495,9 @@ impl Settings {
                                     .child("高级")
                                     .child(Icon::new(arrow).small()),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_advanced(window, cx)
-                            }));
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_advanced(window, cx)),
+                            );
                         let mut rows = vec![
                             number(Field::Leave),
                             number(Field::Restore),
@@ -521,17 +521,15 @@ impl Settings {
                                 number(Field::RestoreFrames),
                             ]);
                         }
-                        group.child(card(rows, cx)).when(self.advanced, |group| {
-                            group.child(hint(
-                                "硬件亮度通过 DDC 控制。帧数较高时，显示器响应可能延长实际过渡时间。", cx,
-                            ).px_1())
-                        })
+                        let note = hint(
+                            "硬件亮度通过 DDC 控制。帧数较高时，显示器响应可能延长实际过渡时间。",
+                            cx,
+                        );
+                        group.child(card(rows, cx)).child(note.px_1())
                     }),
             )
-            .child(section(
-                IconName::Moon,
-                "空闲熄屏",
-                vec![
+            .child({
+                let mut rows = vec![
                     number(Field::Idle),
                     toggle(
                         "active",
@@ -573,10 +571,13 @@ impl Settings {
                         ),
                         false,
                     ),
-                    number(Field::Uncover),
-                ],
-                cx,
-            ))
+                ];
+                if p.blackout_style.has_slats() {
+                    rows.push(number(Field::SlatCount));
+                }
+                rows.push(number(Field::Uncover));
+                section(IconName::Moon, "空闲熄屏", rows, cx)
+            })
             .child(section(
                 IconName::Settings2,
                 "常规",

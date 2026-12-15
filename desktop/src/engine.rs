@@ -862,9 +862,10 @@ impl Controller {
         {
             return;
         }
+        let profile = self.settings.get_effective_profile();
         match self.overlay.cover(
             target.bounds.clone(),
-            OverlayFrame::new(self.settings.get_effective_profile().blackout_style, alpha),
+            OverlayFrame::new(profile.blackout_style, alpha, profile.slat_count),
             self.window_policy.clone(),
         ) {
             Ok(()) => {

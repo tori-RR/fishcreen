@@ -1,4 +1,4 @@
-use crate::config::BlackoutStyle;
+use crate::config::{BlackoutStyle, MAX_SLATS, MIN_SLATS};
 use std::time::{Duration, Instant};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -20,18 +20,15 @@ pub struct OverlayFrame {
 }
 
 impl OverlayFrame {
-    pub fn new(style: BlackoutStyle, progress: u8) -> Self {
+    pub fn new(style: BlackoutStyle, progress: u8, slat_count: u32) -> Self {
         // Both endpoints share the normal rectangular overlay. Instant still
         // fades out on recovery, just like the old disabled fade switch.
-        if matches!(
-            style,
-            BlackoutStyle::Blinds | BlackoutStyle::PerspectiveBlinds
-        ) && (1..255).contains(&progress)
-        {
+        if style.has_slats() && (1..255).contains(&progress) {
             Self {
                 alpha: 255,
                 blinds: Some(BlindFrame {
                     progress,
+                    count: slat_count.clamp(MIN_SLATS, MAX_SLATS),
                     perspective: style == BlackoutStyle::PerspectiveBlinds,
                 }),
             }
@@ -47,6 +44,7 @@ impl OverlayFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlindFrame {
     progress: u8,
+    count: u32,
     perspective: bool,
 }
 
@@ -57,14 +55,12 @@ pub struct Slat {
 }
 
 impl BlindFrame {
-    pub const COUNT: usize = 16;
-
     /// Stagger the top edges through the first 46% of the timeline. Adjacent
     /// slats overlap in time, so the gaps widen toward the bottom. Sampling the
     /// same shape backwards also handles a wake halfway through closing.
     pub fn slats(self, width: i32, height: i32) -> impl Iterator<Item = Slat> {
         const STAGGER: f64 = 0.46;
-        let count = height.clamp(1, Self::COUNT as i32);
+        let count = height.clamp(1, self.count as i32);
         let progress = f64::from(self.progress) / 255.0;
         let edge = move |i: i32| (i64::from(height) * i64::from(i) / i64::from(count)) as i32;
         (0..count).filter_map(move |i| {
@@ -200,6 +196,7 @@ mod tests {
     fn blind_bands(height: i32, progress: u8) -> impl Iterator<Item = (i32, i32)> {
         BlindFrame {
             progress,
+            count: 16,
             perspective: false,
         }
         .slats(1440, height)
@@ -212,17 +209,17 @@ mod tests {
         assert_eq!(Blinds.close_duration(), PerspectiveBlinds.close_duration());
         for progress in [0, 255] {
             assert_eq!(
-                OverlayFrame::new(Blinds, progress),
-                OverlayFrame::new(PerspectiveBlinds, progress)
+                OverlayFrame::new(Blinds, progress, 16),
+                OverlayFrame::new(PerspectiveBlinds, progress, 16)
             );
         }
         let slats = |style, progress| {
-            OverlayFrame::new(style, progress)
+            OverlayFrame::new(style, progress, 16)
                 .blinds
                 .unwrap()
                 .slats(1440, 2560)
         };
-        let mut last = [i32::MAX; BlindFrame::COUNT];
+        let mut last = [i32::MAX; 16];
         for progress in 1..255 {
             for (i, (flat, tilted)) in slats(Blinds, progress)
                 .zip(slats(PerspectiveBlinds, progress))
@@ -287,21 +284,25 @@ mod tests {
         assert_eq!(Fade.close_duration(), Duration::from_secs(5));
         assert_eq!(BlackoutStyle::Instant.close_duration(), Duration::ZERO);
         assert_eq!(
-            OverlayFrame::new(BlackoutStyle::Instant, 128),
-            OverlayFrame::new(Fade, 128)
+            OverlayFrame::new(BlackoutStyle::Instant, 128, 16),
+            OverlayFrame::new(Fade, 128, 16)
         );
-        assert_eq!(OverlayFrame::new(Blinds, 255), OverlayFrame::new(Fade, 255));
+        assert_eq!(
+            OverlayFrame::new(Blinds, 255, 16),
+            OverlayFrame::new(Fade, 255, 16)
+        );
         let mut animator = OverlayAnimator::default();
         let now = Instant::now();
         let halfway = now + Blinds.close_duration() / 2;
         animator.set_target(1., Blinds.close_duration(), now);
         let progress = opacity_alpha(animator.tick(halfway).unwrap());
         assert_eq!(
-            OverlayFrame::new(Blinds, progress),
+            OverlayFrame::new(Blinds, progress, 16),
             OverlayFrame {
                 alpha: 255,
                 blinds: Some(BlindFrame {
                     progress: 128,
+                    count: 16,
                     perspective: false
                 })
             }
@@ -314,7 +315,10 @@ mod tests {
             64
         );
         assert_eq!(animator.tick(halfway + recovery), Some(0.));
-        assert_eq!(OverlayFrame::new(Blinds, 0), OverlayFrame::new(Fade, 0));
+        assert_eq!(
+            OverlayFrame::new(Blinds, 0, 16),
+            OverlayFrame::new(Fade, 0, 16)
+        );
         assert!(animator.next_deadline().is_none());
     }
 

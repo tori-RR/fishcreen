@@ -492,7 +492,7 @@ struct OwnedRegion(HRGN);
 impl OwnedRegion {
     fn blinds(width: i32, height: i32, frame: BlindFrame) -> Result<Self, String> {
         // One region for the whole frame, including any touching closed slats.
-        let mut points = [[POINT::default(); 4]; BlindFrame::COUNT];
+        let mut points = [[POINT::default(); 4]; crate::config::MAX_SLATS as usize];
         let mut count = 0;
         for slat in frame.slats(width, height) {
             points[count] = [
@@ -515,7 +515,7 @@ impl OwnedRegion {
         if count == 0 {
             return Self::rectangle(0, 0, 0, 0);
         }
-        let sizes = [4; BlindFrame::COUNT];
+        let sizes = [4; crate::config::MAX_SLATS as usize];
         let region = unsafe {
             CreatePolyPolygonRgn(
                 points.as_ptr().cast(),
@@ -1549,7 +1549,7 @@ mod tests {
         for style in [Fade, Instant, Blinds, PerspectiveBlinds] {
             let region = overlay_region(
                 &stripe(0, 640),
-                OverlayFrame::new(style, 190).blinds,
+                OverlayFrame::new(style, 190, 16).blinds,
                 &layers,
             )
             .unwrap();
@@ -1641,7 +1641,7 @@ mod tests {
         overlay
             .cover(
                 bounds,
-                OverlayFrame::new(crate::config::BlackoutStyle::Instant, 255),
+                OverlayFrame::new(crate::config::BlackoutStyle::Instant, 255, 16),
                 WindowPolicy::default(),
             )
             .unwrap();
@@ -1941,6 +1941,29 @@ mod tests {
     }
 
     #[test]
+    fn both_blind_regions_follow_the_selected_count_on_uneven_heights() {
+        use crate::config::BlackoutStyle::{Blinds, PerspectiveBlinds};
+        let height = 1441;
+        for style in [Blinds, PerspectiveBlinds] {
+            for count in 10..=50 {
+                let frame = OverlayFrame::new(style, 165, count).blinds.unwrap();
+                let region = OwnedRegion::blinds(960, height, frame).unwrap();
+                let bands: Vec<_> = frame.slats(960, height).collect();
+                assert_eq!(bands.len(), count as usize);
+                for (i, band) in bands.iter().enumerate() {
+                    let top = height * i as i32 / count as i32;
+                    let next = height * (i + 1) as i32 / count as i32;
+                    assert_eq!(band.top, top);
+                    assert!(unsafe { PtInRegion(region.0, 1, top) } != 0);
+                    if band.bottom < next {
+                        assert_eq!(unsafe { PtInRegion(region.0, 1, next - 1) }, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn perspective_blinds_slant_only_on_the_right_and_preserve_the_cutout() {
         use crate::config::BlackoutStyle::{Blinds, PerspectiveBlinds};
         let bounds = Rect {
@@ -1958,7 +1981,7 @@ mod tests {
         let region = |style, progress| {
             overlay_region(
                 &bounds,
-                OverlayFrame::new(style, progress).blinds,
+                OverlayFrame::new(style, progress, 16).blinds,
                 &[opening(&hole)],
             )
             .unwrap()
@@ -2002,7 +2025,7 @@ mod tests {
         };
         overlay_region(
             &bounds,
-            OverlayFrame::new(BlackoutStyle::Blinds, 165).blinds,
+            OverlayFrame::new(BlackoutStyle::Blinds, 165, 16).blinds,
             &[opening(&hole)],
         )
         .unwrap()
@@ -2028,7 +2051,7 @@ mod tests {
             cover_window(
                 window.0,
                 bounds.clone(),
-                OverlayFrame::new(BlackoutStyle::Blinds, progress),
+                OverlayFrame::new(BlackoutStyle::Blinds, progress, 16),
                 WindowPolicy::default(),
                 &mut coverage,
             )

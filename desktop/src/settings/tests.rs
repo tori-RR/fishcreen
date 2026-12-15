@@ -436,6 +436,24 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
         let draft = view.read(cx).draft();
         assert_eq!(draft.mode, Mode::Custom);
         assert_eq!(draft.custom_profile.blackout_style, BlackoutStyle::Blinds);
+        assert_eq!(window.find("slat-count").value(), Some("16"));
+        assert!(
+            window.find("slat-count").bounds().top()
+                > window.find("blackout-style").bounds().bottom()
+        );
+        assert!(
+            window.find("slat-count").bounds().bottom() < window.find("uncover").bounds().top()
+        );
+        window.click("hardware-dimming", cx);
+        window.click("slat-count", cx);
+        window.press("ctrl-a", cx);
+        window.input("47", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(view.read(cx).draft().custom_profile.slat_count, 47);
         window.click("blackout-style", cx);
         window.press("down", cx);
         window.press("enter", cx);
@@ -447,6 +465,7 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
             view.read(cx).draft().custom_profile.blackout_style,
             BlackoutStyle::PerspectiveBlinds
         );
+        assert_eq!(window.find("slat-count").value(), Some("47"));
         window.click("apply", cx);
     })
     .unwrap();
@@ -455,6 +474,8 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     };
     let mut applied = sample();
     applied.settings = edits.merge(applied.settings);
+    assert_eq!(applied.settings.get_effective_profile().slat_count, 47);
+    assert!(!applied.settings.hardware_dimming_enabled);
     assert_eq!(
         applied.settings.get_effective_profile().blackout_style,
         BlackoutStyle::PerspectiveBlinds

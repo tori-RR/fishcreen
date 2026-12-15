@@ -1,4 +1,4 @@
-use crate::config::Profile;
+use crate::config::{Profile, MAX_SLATS, MIN_SLATS};
 
 /// Slider ticks use integers, including for tenths of a second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +11,7 @@ pub(super) enum Field {
     RestoreFrames,
     Idle,
     Uncover,
+    SlatCount,
 }
 
 pub(super) struct Spec {
@@ -23,7 +24,7 @@ pub(super) struct Spec {
 }
 
 use Field::*;
-pub(super) const FIELDS: [Spec; 8] = [
+pub(super) const FIELDS: [Spec; 9] = [
     Spec {
         field: Leave,
         id: "leave",
@@ -88,12 +89,21 @@ pub(super) const FIELDS: [Spec; 8] = [
         max: 50,
         unit: "秒",
     },
+    Spec {
+        field: SlatCount,
+        id: "slat-count",
+        label: "叶片数量",
+        min: MIN_SLATS,
+        max: MAX_SLATS,
+        unit: "片",
+    },
 ];
 
 impl Spec {
     pub fn enabled(&self, p: &Profile, hardware_dimming: bool) -> bool {
         match self.field {
             Idle | Uncover => true,
+            SlatCount => p.blackout_style.has_slats(),
             _ if !hardware_dimming => false,
             Fade => p.brightness_fade_enabled,
             FadeFrames | Exponent => {
@@ -104,7 +114,7 @@ impl Spec {
         }
     }
     fn tenths(&self) -> bool {
-        !matches!(self.field, Idle | FadeFrames | RestoreFrames)
+        !matches!(self.field, Idle | FadeFrames | RestoreFrames | SlatCount)
     }
     pub fn parse(&self, text: &str) -> Result<u32, String> {
         let number = text
@@ -134,6 +144,7 @@ impl Spec {
             RestoreFrames => p.brightness_recovery_frames,
             Idle => (p.idle_blackout_milliseconds + 500) / 1000,
             Uncover => (p.blackout_recovery_milliseconds + 50) / 100,
+            SlatCount => p.slat_count,
         }
     }
     pub fn write(&self, p: &mut Profile, value: u32) {
@@ -147,6 +158,7 @@ impl Spec {
             RestoreFrames => p.brightness_recovery_frames = value,
             Idle => p.idle_blackout_milliseconds = value * 1000,
             Uncover => p.blackout_recovery_milliseconds = value * 100,
+            SlatCount => p.slat_count = value,
         }
     }
 }

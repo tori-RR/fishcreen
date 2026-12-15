@@ -32,6 +32,15 @@ pub enum BlackoutStyle {
     Instant,
 }
 
+pub const MIN_SLATS: u32 = 10;
+pub const MAX_SLATS: u32 = 50;
+
+impl BlackoutStyle {
+    pub fn has_slats(self) -> bool {
+        matches!(self, Self::Blinds | Self::PerspectiveBlinds)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Profile {
@@ -43,6 +52,7 @@ pub struct Profile {
     pub brightness_fade_duration_milliseconds: u32,
     pub brightness_fade_enabled: bool,
     pub blackout_style: BlackoutStyle,
+    pub slat_count: u32,
     pub brightness_fade_frames: u32,
     pub brightness_fade_exponent: f64,
 }
@@ -64,6 +74,7 @@ impl Profile {
             brightness_fade_duration_milliseconds: 300,
             brightness_fade_enabled: true,
             blackout_style: BlackoutStyle::Fade,
+            slat_count: 16,
             brightness_fade_frames: 30,
             brightness_fade_exponent: 2.4,
         }
@@ -80,6 +91,7 @@ impl Profile {
         self.leave_delay_milliseconds = self.leave_delay_milliseconds.clamp(500, 10_000);
         self.idle_blackout_milliseconds = self.idle_blackout_milliseconds.clamp(5000, 300_000);
         self.blackout_recovery_milliseconds = self.blackout_recovery_milliseconds.clamp(100, 5000);
+        self.slat_count = self.slat_count.clamp(MIN_SLATS, MAX_SLATS);
         self.brightness_recovery_milliseconds = self.brightness_recovery_milliseconds.min(1000);
         self.brightness_recovery_frames = self.brightness_recovery_frames.clamp(1, 30);
         self.brightness_fade_duration_milliseconds =
@@ -254,6 +266,7 @@ fn parse_settings(text: &str) -> AppSettings {
         blackout_recovery_milliseconds,
         "CustomBlackoutRecoveryMilliseconds"
     );
+    number!(slat_count, "CustomSlatCount");
     number!(
         brightness_recovery_milliseconds,
         "CustomBrightnessRecoveryMilliseconds"
@@ -341,7 +354,7 @@ fn settings_text(settings: &AppSettings) -> String {
             "CustomBlackoutRecoveryMilliseconds={}\r\nCustomBrightnessRecoveryMilliseconds={}\r\n",
             "CustomBrightnessRecoveryFrames={}\r\nCustomBrightnessFadeDurationMilliseconds={}\r\n",
             "CustomBrightnessFadeEnabled={}\r\nCustomBlackoutFadeEnabled={}\r\n",
-            "CustomBlackoutStyle={:?}\r\n",
+            "CustomBlackoutStyle={:?}\r\nCustomSlatCount={}\r\n",
             "CustomBrightnessFadeFrames={}\r\nCustomBrightnessFadeExponent={:.1}\r\n"
         ),
         settings.target_stable_id,
@@ -361,6 +374,7 @@ fn settings_text(settings: &AppSettings) -> String {
         p.brightness_fade_enabled,
         p.blackout_style != BlackoutStyle::Instant,
         p.blackout_style,
+        p.slat_count,
         p.brightness_fade_frames,
         p.brightness_fade_exponent,
     )
@@ -435,6 +449,17 @@ pub fn log_error(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_blinds_keep_sixteen_slats_and_custom_counts_round_trip() {
+        let old = "Mode=Custom\nCustomBlackoutStyle=Blinds\n";
+        assert_eq!(parse_settings(old).get_effective_profile().slat_count, 16);
+        for (value, expected) in [("-1", 10), ("31", 31), ("51", 50), ("bad", 16)] {
+            let settings = parse_settings(&format!("{old}CustomSlatCount={value}"));
+            assert_eq!(settings.get_effective_profile().slat_count, expected);
+            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        }
+    }
 
     #[test]
     fn blackout_style_migrates_the_switch_and_round_trips_all_choices() {
