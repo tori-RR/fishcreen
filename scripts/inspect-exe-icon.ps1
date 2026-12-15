@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Executable = 'D:\Apps\fishcreen.exe',
+    [string]$Executable = (Join-Path $PSScriptRoot '..\bin\fishcreen.exe'),
     [string]$Output = (Join-Path $PSScriptRoot '..\bin\icon-audit\embedded-icon.png')
 )
 

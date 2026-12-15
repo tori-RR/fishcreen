@@ -1,6 +1,6 @@
 # fishcreen 设置面板
 
-Mode: Operate. Windows desktop WebView2 settings. User confirmed all existing functionality stays, the settings panel is redesigned, a single vertically grouped page shows all parameters, and implementation starts directly in code.
+Mode: Operate. Windows desktop GPUI Kit settings. User confirmed all existing functionality stays, the settings panel is redesigned, a single vertically grouped page shows all parameters, and implementation starts directly in code.
 
 ## Direction contract
 

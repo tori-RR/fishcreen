@@ -1,0 +1,619 @@
+mod fields;
+mod theme;
+mod view;
+
+use crate::{
+    config::{AppSettings, Mode, Profile, ThemeMode},
+    engine::{Engine, Snapshot},
+    native::{self, Monitor},
+    tray::{Event, Operation, MODES},
+};
+use async_channel::Sender;
+use fields::{Field, Spec, FIELDS};
+use gpui_kit::{
+    component::{
+        input::{Input, InputEvent, InputState},
+        select::{Select, SelectEvent, SelectItem, SelectState},
+        slider::{Slider, SliderEvent, SliderState, SliderValue},
+        WindowExt,
+    },
+    *,
+};
+use std::{sync::Arc, time::Duration};
+
+gpui_kit::actions!(fishcreen, [Apply]);
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("ctrl-s", Apply, Some("Fishcreen"))]);
+}
+
+fn options(cx: &App) -> WindowOptions {
+    let height = cx.primary_display().map_or(px(850.), |d| {
+        (d.visible_bounds().size.height - px(68.)).clamp(px(520.), px(850.))
+    });
+    WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(572.), height), cx)),
+        window_min_size: Some(size(px(420.), px(520.))),
+        ..Default::default()
+    }
+}
+
+fn sample() -> Snapshot {
+    Snapshot {
+        settings: AppSettings {
+            target_stable_id: "sample".into(),
+            ..Default::default()
+        },
+        monitors: vec![Monitor {
+            stable_id: "sample".into(),
+            name: "Dell S2417DG".into(),
+            gdi_name: "DISPLAY2".into(),
+            bounds: native::Rect {
+                left: -1440,
+                top: 0,
+                right: 0,
+                bottom: 2560,
+            },
+            primary: false,
+        }],
+        status: "界面预览 · 仅使用示例数据".into(),
+        brightness_dimmed: false,
+        overlay_opacity: 0.,
+        recovery_requires_confirmation: None,
+    }
+}
+
+// This path has no engine, tray, registry access, single-instance lock or file storage.
+pub fn preview(cx: &mut App) {
+    let (tx, rx) = async_channel::unbounded();
+    let mut snapshot = sample();
+    let initial = snapshot.clone();
+    let opening = gpui_kit::open_window(options(cx), cx, move |window, cx| {
+        window.set_window_title("fishcreen 设置预览 · GPUI-Fast");
+        cx.new(|cx| Settings::new(initial, false, tx, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            eprintln!("{error}");
+            cx.update(|cx| cx.quit());
+            return;
+        }
+        let mut startup = false;
+        while let Ok(Event::Run(op, Some(reply))) = rx.recv().await {
+            let result = if let Operation::Apply(edits) = op {
+                snapshot.settings = edits.merge(snapshot.settings);
+                startup = edits.startup.unwrap_or(startup);
+                Ok((snapshot.clone(), startup))
+            } else {
+                Err("预览模式不会操作真实显示器".into())
+            };
+            let _ = reply.try_send(result);
+        }
+    })
+    .detach();
+}
+
+pub async fn show(
+    engine: Arc<Engine>,
+    sender: Sender<Event>,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    if let Some(handle) = cx.update(|cx| cx.windows().first().copied()) {
+        return handle
+            .update(cx, |_, window, _| window.activate_window())
+            .map_err(|e| e.to_string());
+    }
+    engine.refresh_monitors();
+    let opening = cx.update(|cx| {
+        gpui_kit::open_window(options(cx), cx, move |window, cx| {
+            window.set_window_title("fishcreen 设置");
+            let settings = cx.new(|cx| {
+                Settings::new(
+                    engine.snapshot(),
+                    native::startup_enabled().unwrap_or(false),
+                    sender,
+                    window,
+                    cx,
+                )
+            });
+            let weak = settings.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                weak.read_with(cx, |s, _| !s.busy).unwrap_or(true)
+            });
+            let weak = settings.downgrade();
+            window
+                .spawn(cx, async move |cx| loop {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    if weak
+                        .update_in(cx, |this, window, cx| {
+                            if !this.busy {
+                                this.refresh(
+                                    engine.snapshot(),
+                                    native::startup_enabled().unwrap_or(this.startup),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                })
+                .detach();
+            settings
+        })
+    });
+    opening.await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[derive(Default, Clone, PartialEq)]
+pub struct Edits {
+    target: Option<String>,
+    mode: Option<Mode>,
+    profile: Option<Profile>,
+    active: Option<bool>,
+    theme: Option<ThemeMode>,
+    pub startup: Option<bool>,
+}
+
+impl Edits {
+    pub fn merge(&self, mut base: AppSettings) -> AppSettings {
+        if let Some(target) = &self.target {
+            base.target_stable_id.clone_from(target);
+        }
+        if let Some(mode) = self.mode {
+            base.mode = mode;
+        }
+        if let Some(profile) = &self.profile {
+            base.custom_profile.clone_from(profile);
+        }
+        if let Some(active) = self.active {
+            base.show_active_window = active;
+        }
+        if let Some(theme) = self.theme {
+            base.theme_mode = theme;
+        }
+        base
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Choice<T>(T, SharedString);
+impl<T: Clone + PartialEq> SelectItem for Choice<T> {
+    type Value = T;
+    fn title(&self) -> SharedString {
+        self.1.clone()
+    }
+    fn value(&self) -> &T {
+        &self.0
+    }
+}
+type Picker<T> = Entity<SelectState<Vec<Choice<T>>>>;
+fn picker<T: Clone + PartialEq + 'static>(
+    choices: Vec<Choice<T>>,
+    selected: &T,
+    window: &mut Window,
+    cx: &mut App,
+) -> Picker<T> {
+    let index = choices
+        .iter()
+        .position(|c| &c.0 == selected)
+        .map(component::IndexPath::new);
+    cx.new(|cx| SelectState::new(choices, index, window, cx).searchable(false))
+}
+
+fn targets(monitors: &[Monitor], target: &str) -> Vec<Choice<String>> {
+    let mut choices: Vec<_> = monitors
+        .iter()
+        .map(|m| {
+            let mut label = m.name.clone();
+            if monitors.iter().filter(|other| other.name == m.name).count() > 1 {
+                label.push_str(&format!(" · {}", m.gdi_name.trim_start_matches(r"\\.\")));
+            }
+            if m.primary {
+                label.push_str("（主屏）");
+            }
+            Choice(m.stable_id.clone(), label.into())
+        })
+        .collect();
+    if !choices.iter().any(|c| c.0 == target) {
+        choices.push(Choice(target.into(), "未连接或需重新绑定".into()));
+    }
+    choices
+}
+
+struct Number {
+    spec: &'static Spec,
+    slider: Entity<SliderState>,
+    input: Entity<InputState>,
+    pending: bool,
+}
+
+struct Settings {
+    snapshot: Snapshot,
+    startup: bool,
+    edits: Edits,
+    target: Picker<String>,
+    mode: Picker<Mode>,
+    appearance: Picker<ThemeMode>,
+    numbers: Vec<Number>,
+    sender: Sender<Event>,
+    busy: bool,
+    error: Option<String>,
+    feedback: Option<&'static str>,
+    logo: Arc<Image>,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Settings {
+    fn new(
+        snapshot: Snapshot,
+        startup: bool,
+        sender: Sender<Event>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = &snapshot.settings;
+        theme::apply(settings.theme_mode, window, cx);
+        let target = picker(
+            targets(&snapshot.monitors, &settings.target_stable_id),
+            &settings.target_stable_id,
+            window,
+            cx,
+        );
+        let mode = picker(
+            MODES
+                .map(|(value, _, name)| Choice(value, name.into()))
+                .to_vec(),
+            &settings.mode,
+            window,
+            cx,
+        );
+        let appearance = picker(
+            vec![
+                Choice(ThemeMode::System, "跟随系统".into()),
+                Choice(ThemeMode::Light, "明亮".into()),
+                Choice(ThemeMode::Dark, "黑暗".into()),
+            ],
+            &settings.theme_mode,
+            window,
+            cx,
+        );
+        let mut subscriptions = vec![
+            cx.subscribe_in(&target, window, |this, _, event, window, cx| {
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    let old_target = this.draft().target_stable_id;
+                    this.edits.target = Some(id.clone());
+                    if old_target != *id
+                        && !this
+                            .snapshot
+                            .monitors
+                            .iter()
+                            .any(|m| m.stable_id == old_target)
+                    {
+                        this.sync_targets(id, window, cx);
+                    }
+                    this.sync(window, cx);
+                }
+            }),
+            cx.subscribe_in(&mode, window, |this, _, event, window, cx| {
+                if let SelectEvent::Confirm(Some(mode)) = event {
+                    this.edits.mode = Some(*mode);
+                    for n in &mut this.numbers {
+                        n.pending = false;
+                    }
+                    this.sync(window, cx);
+                }
+            }),
+            cx.subscribe_in(&appearance, window, |this, _, event, window, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.edits.theme = Some(*value);
+                    theme::apply(*value, window, cx);
+                    this.changed(cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                theme::apply(this.draft().theme_mode, window, cx);
+            }),
+        ];
+        let profile = Self::profile(settings);
+        let numbers = FIELDS
+            .iter()
+            .map(|spec| {
+                let slider = cx.new(|_| {
+                    SliderState::new()
+                        .min(spec.min as f32)
+                        .max(spec.max as f32)
+                        .step(1.)
+                        .default_value(spec.ticks(&profile) as f32)
+                });
+                let input =
+                    cx.new(|cx| InputState::new(window, cx).default_value(spec.display(&profile)));
+                input.update(cx, |state, cx| state.set_text_align(TextAlign::Right, cx));
+                subscriptions.push(cx.subscribe_in(
+                    &slider,
+                    window,
+                    move |this, _, event, window, cx| {
+                        if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                            this.change_number(spec, value.round() as u32, window, cx);
+                        }
+                    },
+                ));
+                subscriptions.push(cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this, _, event, window, cx| match event {
+                        InputEvent::Change => {
+                            this.numbers[spec.field as usize].pending = true;
+                            this.changed(cx);
+                        }
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            this.commit_number(spec, window, cx);
+                        }
+                        _ => {}
+                    },
+                ));
+                Number {
+                    spec,
+                    slider,
+                    input,
+                    pending: false,
+                }
+            })
+            .collect();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Self {
+            snapshot,
+            startup,
+            edits: Edits::default(),
+            target,
+            mode,
+            appearance,
+            numbers,
+            sender,
+            busy: false,
+            error: None,
+            feedback: None,
+            focus,
+            _subscriptions: subscriptions,
+            logo: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../../assets/fishcreen.png").to_vec(),
+            )),
+        }
+    }
+
+    fn draft(&self) -> AppSettings {
+        self.edits.merge(self.snapshot.settings.clone())
+    }
+    fn profile(settings: &AppSettings) -> Profile {
+        match settings.mode {
+            Mode::Off | Mode::Custom => settings.custom_profile.clone(),
+            _ => settings.get_effective_profile(),
+        }
+    }
+    fn dirty(&self) -> bool {
+        self.edits != Edits::default() || self.numbers.iter().any(|n| n.pending)
+    }
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.feedback = None;
+        cx.notify();
+    }
+    fn refresh(
+        &mut self,
+        next: Snapshot,
+        startup: bool,
+        reset: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.draft();
+        let same_inventory = self.snapshot.monitors == next.monitors;
+        if !reset
+            && same_inventory
+            && self.snapshot.status == next.status
+            && self.snapshot.recovery_requires_confirmation == next.recovery_requires_confirmation
+            && self.snapshot.settings == next.settings
+            && self.startup == startup
+        {
+            return;
+        }
+        self.snapshot = next;
+        self.startup = startup;
+        if reset {
+            self.edits = Edits::default();
+            for n in &mut self.numbers {
+                n.pending = false;
+            }
+        }
+        let draft = self.draft();
+        if previous.theme_mode != draft.theme_mode {
+            theme::apply(draft.theme_mode, window, cx);
+            self.appearance.update(cx, |state, cx| {
+                state.set_selected_value(&draft.theme_mode, window, cx)
+            });
+        }
+        if !same_inventory || previous.target_stable_id != draft.target_stable_id {
+            self.sync_targets(&draft.target_stable_id, window, cx);
+        }
+        self.sync_controls(&draft, window, cx);
+        cx.notify();
+    }
+    fn sync_targets(&self, target: &String, window: &mut Window, cx: &mut Context<Self>) {
+        self.target.update(cx, |state, cx| {
+            state.set_items(targets(&self.snapshot.monitors, target), window, cx);
+            state.set_selected_value(target, window, cx);
+        });
+    }
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_controls(&self.draft(), window, cx);
+        self.changed(cx);
+    }
+    fn sync_controls(&mut self, draft: &AppSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode.read(cx).selected_value() != Some(&draft.mode) {
+            self.mode.update(cx, |state, cx| {
+                state.set_selected_value(&draft.mode, window, cx)
+            });
+        }
+        let p = Self::profile(draft);
+        for n in &mut self.numbers {
+            let ticks = n.spec.ticks(&p) as f32;
+            if n.slider.read(cx).value() != SliderValue::Single(ticks) {
+                n.slider
+                    .update(cx, |state, cx| state.set_value(ticks, window, cx));
+            }
+            if !n.spec.enabled(&p) {
+                n.pending = false;
+            }
+            let text = n.spec.display(&p);
+            if !n.pending && n.input.read(cx).value().as_ref() != text {
+                n.input
+                    .update(cx, |state, cx| state.set_value(text, window, cx));
+            }
+        }
+    }
+    fn custom(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        self.edits.mode = Some(Mode::Custom);
+        self.edits.profile = Some(profile);
+        self.sync(window, cx);
+    }
+    fn change_number(
+        &mut self,
+        spec: &Spec,
+        value: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.numbers[spec.field as usize].pending = false;
+        let mut p = Self::profile(&self.draft());
+        if spec.ticks(&p) != value {
+            spec.write(&mut p, value);
+            self.custom(p, window, cx);
+        } else {
+            self.sync(window, cx);
+        }
+    }
+    fn commit_number(&mut self, spec: &Spec, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let n = &self.numbers[spec.field as usize];
+        if !n.pending {
+            return true;
+        }
+        match spec.parse(&n.input.read(cx).value()) {
+            Ok(value) => {
+                self.change_number(spec, value, window, cx);
+                true
+            }
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                false
+            }
+        }
+    }
+    fn apply(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || window.has_active_dialog(cx) {
+            return;
+        }
+        // A keyboard shortcut can arrive before the input's deferred Change event.
+        let profile = Self::profile(&self.draft());
+        for n in &mut self.numbers {
+            n.pending = n.spec.enabled(&profile)
+                && n.input.read(cx).value().as_ref() != n.spec.display(&profile);
+        }
+        for spec in &FIELDS {
+            if !self.commit_number(spec, window, cx) {
+                self.numbers[spec.field as usize]
+                    .input
+                    .update(cx, |state, cx| state.focus(window, cx));
+                return;
+            }
+        }
+        self.run(Operation::Apply(self.edits.clone()), close, window, cx);
+    }
+    fn run(&mut self, op: Operation, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let reset = matches!(op, Operation::Apply(_));
+        let message = match &op {
+            Operation::Restore => "已请求恢复亮度",
+            Operation::Confirm { .. } => "已恢复原屏幕亮度",
+            _ => "设置已保存",
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        if self.sender.try_send(Event::Run(op, Some(tx))).is_err() {
+            self.error = Some("调光核心已停止".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.changed(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("调光核心已停止".into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok((snapshot, startup)) => {
+                        this.refresh(snapshot, startup, reset, window, cx);
+                        this.feedback = Some(message);
+                        if close {
+                            window.remove_window();
+                        }
+                    }
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn confirm(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.draft().target_stable_id;
+        let Some(monitor) = self
+            .snapshot
+            .monitors
+            .iter()
+            .find(|m| m.stable_id == target)
+        else {
+            return;
+        };
+        let Some(model) = self.snapshot.recovery_requires_confirmation.clone() else {
+            return;
+        };
+        let description=format!("请确认「{} · {}」是之前被调暗的原屏幕。同型号的其他屏幕也可能出现在列表中。仅恢复记录中的亮度，其他修改不会应用。",monitor.name,monitor.gdi_name);
+        let weak = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (weak, model, target) = (weak.clone(), model.clone(), target.clone());
+            dialog
+                .confirm()
+                .title("确认原来的物理屏幕")
+                .description(description.clone())
+                .ok_text("确认并恢复")
+                .cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.run(
+                            Operation::Confirm {
+                                target: target.clone(),
+                                model: model.clone(),
+                            },
+                            false,
+                            window,
+                            cx,
+                        );
+                    });
+                    true
+                })
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

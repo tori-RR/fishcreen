@@ -4,13 +4,13 @@
 
 ## Platform
 
-web
+desktop
 
-Windows 桌面应用，设置面板由 Tauri / WebView2 承载，后台控制由 Rust 执行。
+Windows 桌面应用，设置面板由 GPUI 与 GPUI Kit 绘制，后台控制由 Rust 执行。
 
 ## Stack
 
-用户指定 Rust + Tauri。设置面板使用 TypeScript 和原生 HTML/CSS；Vite 提供开发与打包。
+Rust、GPUI、GPUI Kit、tray-icon 与 Win32。使用 Cargo 编译和测试。
 
 ## Users
 
@@ -32,7 +32,7 @@ Windows 桌面应用，设置面板由 Tauri / WebView2 承载，后台控制由
 - 硬件亮度渐变、黑幕渐变开关；默认黑暗主题，仍可选跟随系统、明亮。
 - 托盘、开机启动开关、应用不关闭窗口、保存并关闭、立即恢复与退出恢复。
 - 兼容 %LocalAppData%\\fishcreen 中的原有配置与亮度恢复记录；变更配置前备份。
-- 成品默认部署到 D:\\Apps；旧版源码保留以便回退。
+- 成品默认输出到项目的 `bin/` 目录，旧版源码保留以便回退。
 - DDC 每次写入有硬件延迟，参数不是实际时长的保证；本次断电后显示器恢复，触发原因尚未确认。
 
 ## Brand Commitments
@@ -47,5 +47,5 @@ src/ 下的现有 WinForms 实现、README.md、用户此前认可的设置面�
 
 - 先看清屏幕、模式与当前状态，再调整参数。
 - 操作可恢复，退出和异常后保留恢复能力。
-- 设置面板按需创建，关闭后销毁 WebView，后台不用 WebView 画黑幕。
+- 设置面板按需创建，关闭后释放窗口。Win32 黑幕与设置窗口独立。
 - 参数含义和单位一致，保留用户配置。

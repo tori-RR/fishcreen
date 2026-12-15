@@ -1,0 +1,173 @@
+use crate::config::Profile;
+
+/// Slider ticks use integers, including for tenths of a second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Field {
+    Leave,
+    Fade,
+    FadeFrames,
+    Exponent,
+    Restore,
+    RestoreFrames,
+    Idle,
+    Uncover,
+}
+
+pub(super) struct Spec {
+    pub field: Field,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub min: u32,
+    pub max: u32,
+    pub unit: &'static str,
+}
+
+use Field::*;
+pub(super) const FIELDS: [Spec; 8] = [
+    Spec {
+        field: Leave,
+        id: "leave",
+        label: "鼠标离开后变暗",
+        min: 5,
+        max: 100,
+        unit: "秒",
+    },
+    Spec {
+        field: Fade,
+        id: "fade",
+        label: "亮度变暗时间",
+        min: 0,
+        max: 30,
+        unit: "秒",
+    },
+    Spec {
+        field: FadeFrames,
+        id: "fade-frames",
+        label: "亮度变暗帧数",
+        min: 5,
+        max: 60,
+        unit: "帧",
+    },
+    Spec {
+        field: Exponent,
+        id: "exponent",
+        label: "曲线指数",
+        min: 10,
+        max: 40,
+        unit: "",
+    },
+    Spec {
+        field: Restore,
+        id: "restore-time",
+        label: "亮度恢复时间",
+        min: 0,
+        max: 10,
+        unit: "秒",
+    },
+    Spec {
+        field: RestoreFrames,
+        id: "restore-frames",
+        label: "亮度恢复帧数",
+        min: 1,
+        max: 30,
+        unit: "帧",
+    },
+    Spec {
+        field: Idle,
+        id: "idle",
+        label: "鼠标无动作后黑屏",
+        min: 5,
+        max: 300,
+        unit: "秒",
+    },
+    Spec {
+        field: Uncover,
+        id: "uncover",
+        label: "黑幕恢复时间",
+        min: 1,
+        max: 50,
+        unit: "秒",
+    },
+];
+
+impl Spec {
+    pub fn enabled(&self, p: &Profile) -> bool {
+        match self.field {
+            Fade => p.brightness_fade_enabled,
+            FadeFrames | Exponent => {
+                p.brightness_fade_enabled && p.brightness_fade_duration_milliseconds > 0
+            }
+            RestoreFrames => p.brightness_recovery_milliseconds > 0,
+            _ => true,
+        }
+    }
+    fn tenths(&self) -> bool {
+        !matches!(self.field, Idle | FadeFrames | RestoreFrames)
+    }
+    pub fn parse(&self, text: &str) -> Result<u32, String> {
+        let number = text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("请为「{}」输入有效数字", self.label))?;
+        let scaled = if self.tenths() { number * 10.0 } else { number };
+        Ok(scaled.clamp(self.min as f64, self.max as f64).round() as u32)
+    }
+    pub fn display(&self, p: &Profile) -> String {
+        let value = self.ticks(p);
+        if self.tenths() {
+            format!("{}.{}", value / 10, value % 10)
+        } else {
+            value.to_string()
+        }
+    }
+    pub fn ticks(&self, p: &Profile) -> u32 {
+        match self.field {
+            Leave => (p.leave_delay_milliseconds + 50) / 100,
+            Fade => (p.brightness_fade_duration_milliseconds + 50) / 100,
+            FadeFrames => p.brightness_fade_frames,
+            Exponent => (p.brightness_fade_exponent * 10.0).round() as u32,
+            Restore => (p.brightness_recovery_milliseconds + 50) / 100,
+            RestoreFrames => p.brightness_recovery_frames,
+            Idle => (p.idle_blackout_milliseconds + 500) / 1000,
+            Uncover => (p.blackout_recovery_milliseconds + 50) / 100,
+        }
+    }
+    pub fn write(&self, p: &mut Profile, value: u32) {
+        let value = value.clamp(self.min, self.max);
+        match self.field {
+            Leave => p.leave_delay_milliseconds = value * 100,
+            Fade => p.brightness_fade_duration_milliseconds = value * 100,
+            FadeFrames => p.brightness_fade_frames = value,
+            Exponent => p.brightness_fade_exponent = value as f64 / 10.0,
+            Restore => p.brightness_recovery_milliseconds = value * 100,
+            RestoreFrames => p.brightness_recovery_frames = value,
+            Idle => p.idle_blackout_milliseconds = value * 1000,
+            Uncover => p.blackout_recovery_milliseconds = value * 100,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_slider_step_round_trips_and_rejects_invalid_numbers() {
+        let mut p = Profile::daily();
+        for s in &FIELDS {
+            for text in ["", " ", "NaN", "-inf", "1e9999", "a"] {
+                assert!(s.parse(text).is_err());
+            }
+            assert_eq!(s.parse("-1").unwrap(), s.min);
+            assert_eq!(s.parse("999").unwrap(), s.max);
+            for value in s.min..=s.max {
+                s.write(&mut p, value);
+                p.normalize();
+                assert_eq!(s.parse(&s.display(&p)), Ok(value));
+            }
+        }
+        assert_eq!(FIELDS[0].parse("1.55"), Ok(16));
+        assert_eq!(FIELDS[2].parse("5.5"), Ok(6));
+    }
+}

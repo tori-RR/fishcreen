@@ -1,0 +1,474 @@
+use super::*;
+use gpui_kit::{
+    component::{
+        button::{Button, ButtonVariants},
+        h_flex,
+        scroll::ScrollableElement,
+        switch::Switch,
+        v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable,
+    },
+    prelude::FluentBuilder,
+};
+
+fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .line_height(rems(1.125))
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+fn header_status(status: &str) -> &str {
+    match status {
+        "正在降低目标屏幕亮度…" => "正在降低亮度…",
+        "正在恢复目标屏幕亮度…" => "正在恢复亮度…",
+        "目标屏幕已调至最低亮度" => "已调至最低亮度",
+        "目标屏幕亮度已恢复" => "亮度已恢复",
+        _ => status,
+    }
+}
+
+fn row(label: &'static str, detail: Option<Div>, control: impl IntoElement, stack: bool) -> Div {
+    div()
+        .flex()
+        .when(!stack, |e| e.items_center().gap_4())
+        .when(stack, |e| e.flex_col().gap_2())
+        .min_h(rems(3.5))
+        .py_3()
+        .justify_between()
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap_1()
+                .when(!stack, |e| e.flex_1())
+                .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                .children(detail),
+        )
+        .child(control)
+}
+
+fn section(icon: IconName, title: &'static str, rows: Vec<Div>, cx: &App) -> Div {
+    v_flex()
+        .gap_2()
+        .flex_shrink_0()
+        .child(
+            h_flex()
+                .gap_2()
+                .pl_1()
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::new(icon).small())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                ),
+        )
+        .child(
+            v_flex()
+                .px_4()
+                .bg(cx.theme().group_box)
+                .rounded(cx.theme().radius_lg)
+                .children(rows.into_iter().enumerate().map(|(ix, row)| {
+                    row.when(ix != 0, |e| e.border_t_1().border_color(cx.theme().border))
+                })),
+        )
+}
+
+impl Settings {
+    fn header(&self, cx: &Context<Self>) -> Div {
+        h_flex()
+            .flex_shrink_0()
+            .gap_3()
+            .py_5()
+            .child(img(self.logo.clone()).size_11().flex_shrink_0())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_baseline()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("fishcreen"),
+                            )
+                            .child(hint(env!("CARGO_PKG_VERSION"), cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .id("live-status")
+                            .role(Role::Status)
+                            .child(
+                                div()
+                                    .size_1p5()
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(cx.theme().success),
+                            )
+                            .child(hint(header_status(&self.snapshot.status).to_owned(), cx)),
+                    ),
+            )
+            .child(
+                Button::new("restore")
+                    .ghost()
+                    .icon(IconName::Undo2)
+                    .label("立即恢复")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Operation::Restore, false, window, cx)
+                    })),
+            )
+    }
+
+    fn screens(&self, draft: &AppSettings, width: Rems, cx: &Context<Self>) -> Div {
+        let monitor = self
+            .snapshot
+            .monitors
+            .iter()
+            .find(|m| m.stable_id == draft.target_stable_id);
+        let detail = monitor.map_or_else(
+            || "未连接或需重新绑定，自动控制已暂停".into(),
+            |m| {
+                let b = &m.bounds;
+                format!(
+                    "{} × {} · {}",
+                    b.right - b.left,
+                    b.bottom - b.top,
+                    if m.primary { "主屏" } else { "副屏" }
+                )
+            },
+        );
+        let mut rows = vec![row(
+            "生效屏幕",
+            Some(hint(detail, cx)),
+            div().w(width).flex_shrink_0().child(
+                Select::new(&self.target)
+                    .id("monitor")
+                    .accessibility_label("生效屏幕")
+                    .w_full()
+                    .disabled(self.busy),
+            ),
+            false,
+        )];
+        if let Some(model) = &self.snapshot.recovery_requires_confirmation {
+            rows.push(row(
+                "旧版亮度记录",
+                Some(hint(
+                    format!("请选择之前被调暗的 {model} 原屏幕，再确认恢复。"),
+                    cx,
+                )),
+                Button::new("confirm-recovery")
+                    .label("确认原屏幕并恢复…")
+                    .disabled(self.busy || monitor.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
+                true,
+            ));
+        }
+        rows.push(row(
+            "运行模式",
+            None,
+            div().w(width).flex_shrink_0().child(
+                Select::new(&self.mode)
+                    .id("mode")
+                    .accessibility_label("运行模式")
+                    .w_full()
+                    .disabled(self.busy),
+            ),
+            false,
+        ));
+        section(IconName::PanelRight, "屏幕与模式", rows, cx)
+    }
+
+    fn footer(&self, compact: bool, cx: &Context<Self>) -> Div {
+        let dirty = self.dirty();
+        let status = if self.busy {
+            "处理中…"
+        } else if dirty {
+            "有未应用的修改"
+        } else {
+            self.feedback.unwrap_or("设置已保存")
+        };
+        let w = if compact { rems(3.875) } else { rems(4.75) };
+        v_flex()
+            .flex_shrink_0()
+            .py_4()
+            .gap_2()
+            .when_some(self.error.as_ref(), |e, error| {
+                e.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                )
+            })
+            .when(dirty && self.feedback.is_some(), |e| {
+                e.child(hint(self.feedback.unwrap(), cx))
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .id("save-status")
+                            .role(Role::Status)
+                            .child(hint(status, cx)),
+                    )
+                    .child(
+                        Button::new("cancel")
+                            .secondary()
+                            .label("取消")
+                            .w(w)
+                            .disabled(self.busy)
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
+                    .child(
+                        Button::new("apply")
+                            .secondary()
+                            .label("应用")
+                            .tooltip("应用并保持窗口打开  Ctrl+S")
+                            .w(w)
+                            .disabled(self.busy || !dirty)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.apply(false, window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("save")
+                            .primary()
+                            .label("保存")
+                            .w(w)
+                            .disabled(self.busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.apply(true, window, cx)),
+                            ),
+                    ),
+            )
+    }
+
+    fn content(&self, compact: bool, cx: &Context<Self>) -> Div {
+        let draft = self.draft();
+        let p = Self::profile(&draft);
+        let width = if compact { rems(10.75) } else { rems(13.5) };
+        let number = |field: Field| {
+            let n = &self.numbers[field as usize];
+            let spec = n.spec;
+            let enabled = spec.enabled(&p);
+            let disabled = self.busy || !enabled;
+            row(
+                spec.label,
+                None,
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .when(!compact, |e| e.w(width))
+                    .child(
+                        div().flex_1().min_w_0().px_2().child(
+                            Slider::new(&n.slider)
+                                .accessibility_label(spec.label)
+                                .disabled(disabled),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                div().w(rems(3.5)).flex_shrink_0().child(
+                                    Input::new(&n.input)
+                                        .id(spec.id)
+                                        .aria_label(format!("{}数值", spec.label))
+                                        .w_full()
+                                        .disabled(disabled),
+                                ),
+                            )
+                            .child(hint(spec.unit, cx).w_4()),
+                    ),
+                compact,
+            )
+            .when(!enabled, |e| e.opacity(0.65))
+        };
+        let toggle =
+            |id: &'static str,
+             label: &'static str,
+             value: bool,
+             update: fn(&mut Self, bool, &mut Window, &mut Context<Self>)| {
+                row(
+                    label,
+                    None,
+                    Switch::new(id)
+                        .accessibility_label(label)
+                        .checked(value)
+                        .disabled(self.busy)
+                        .on_change(cx.listener(move |this, checked, window, cx| {
+                            update(this, *checked, window, cx)
+                        })),
+                    false,
+                )
+            };
+        v_flex()
+            .gap_6()
+            .pb_5()
+            .child(self.screens(&draft, width, cx))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section(
+                        IconName::Sun,
+                        "失焦渐暗",
+                        vec![
+                            number(Field::Leave),
+                            toggle(
+                                "fade-enabled",
+                                "亮度渐变",
+                                p.brightness_fade_enabled,
+                                |this, v, window, cx| {
+                                    let mut profile = Self::profile(&this.draft());
+                                    profile.brightness_fade_enabled = v;
+                                    this.custom(profile, window, cx);
+                                },
+                            ),
+                            number(Field::Fade),
+                            number(Field::FadeFrames),
+                            number(Field::Exponent),
+                        ],
+                        cx,
+                    ))
+                    .child(
+                        hint(
+                            "硬件亮度通过 DDC 控制。帧数较高时，显示器响应可能延长实际过渡时间。",
+                            cx,
+                        )
+                        .px_1(),
+                    ),
+            )
+            .child(section(
+                IconName::RotateCw,
+                "亮度恢复",
+                vec![number(Field::Restore), number(Field::RestoreFrames)],
+                cx,
+            ))
+            .child(section(
+                IconName::Moon,
+                "空闲熄屏",
+                vec![
+                    number(Field::Idle),
+                    toggle(
+                        "active",
+                        "显示活跃窗口",
+                        draft.show_active_window,
+                        |this, v, _, cx| {
+                            this.edits.active = Some(v);
+                            this.changed(cx);
+                        },
+                    ),
+                    toggle(
+                        "blackout-fade",
+                        "黑幕渐变",
+                        p.blackout_fade_enabled,
+                        |this, v, window, cx| {
+                            let mut profile = Self::profile(&this.draft());
+                            profile.blackout_fade_enabled = v;
+                            this.custom(profile, window, cx);
+                        },
+                    ),
+                    number(Field::Uncover),
+                ],
+                cx,
+            ))
+            .child(section(
+                IconName::Settings2,
+                "常规",
+                vec![
+                    row(
+                        "界面外观",
+                        None,
+                        div().w(width).flex_shrink_0().child(
+                            Select::new(&self.appearance)
+                                .id("theme")
+                                .accessibility_label("界面外观")
+                                .w_full()
+                                .disabled(self.busy),
+                        ),
+                        false,
+                    ),
+                    toggle(
+                        "startup",
+                        "开机自动启动",
+                        self.edits.startup.unwrap_or(self.startup),
+                        |this, v, _, cx| {
+                            this.edits.startup = Some(v);
+                            this.changed(cx);
+                        },
+                    ),
+                ],
+                cx,
+            ))
+    }
+}
+
+impl Render for Settings {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = window.viewport_size().width < window.rem_size() * 32.;
+        let column = || {
+            div()
+                .w_full()
+                .max_w(rems(46.))
+                .mx_auto()
+                .when(compact, |e| e.px_4())
+                .when(!compact, |e| e.px_6())
+        };
+        v_flex()
+            .id("settings")
+            .key_context("Fishcreen")
+            .track_focus(&self.focus)
+            .tab_group()
+            .on_action(cx.listener(|this, _: &Apply, window, cx| this.apply(false, window, cx)))
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .text_sm()
+            .child(column().flex_shrink_0().child(self.header(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(column().child(self.content(compact, cx)))
+                    .overflow_y_scrollbar(),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(column().child(self.footer(compact, cx))),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::header_status;
+
+    #[test]
+    fn header_shortens_brightness_updates_and_keeps_other_messages() {
+        for (status, display) in [
+            ("正在降低目标屏幕亮度…", "正在降低亮度…"),
+            ("目标屏幕已调至最低亮度", "已调至最低亮度"),
+            ("正在恢复目标屏幕亮度…", "正在恢复亮度…"),
+            ("目标屏幕亮度已恢复", "亮度已恢复"),
+            (
+                "未找到已选择的屏幕，已暂停自动暗屏",
+                "未找到已选择的屏幕，已暂停自动暗屏",
+            ),
+        ] {
+            assert_eq!(header_status(status), display);
+        }
+    }
+}

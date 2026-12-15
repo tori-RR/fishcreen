@@ -1,27 +1,22 @@
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = 'D:\Apps',
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'bin'),
     [switch]$NoDeploy,
-    [switch]$Launch
+    [switch]$Launch,
+    [switch]$Preview
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Push-Location -LiteralPath $projectRoot
 try {
-    $devLoader = 'D:\Workshop\_codex\dev-env-20261026\Enter-DevEnv.ps1'
-    if (-not (Get-Command link.exe -ErrorAction SilentlyContinue) -and
-        (Test-Path -LiteralPath $devLoader)) {
-        . $devLoader
-    }
-    . (Join-Path $projectRoot 'scripts\frontend-deps.ps1')
-    Ensure-FrontendDependencies -ProjectRoot $projectRoot | Out-Null
-    & node '.\node_modules\@tauri-apps\cli\tauri.js' build --no-bundle -- --locked -j 1
-    if ($LASTEXITCODE -ne 0) { throw 'Tauri release build failed.' }
-    $artifact = Join-Path $projectRoot 'src-tauri\target\release\fishcreen.exe'
+    & cargo build --locked --release --manifest-path desktop/Cargo.toml
+    if ($LASTEXITCODE -ne 0) { throw 'Rust release build failed.' }
+    $artifact = Join-Path $projectRoot 'desktop\target\release\fishcreen.exe'
     if (-not (Test-Path -LiteralPath $artifact)) { throw "Missing artifact: $artifact" }
     $destination = $artifact
-    if (-not $NoDeploy) {
+    # A preview must never replace the installed program by default.
+    if (-not $NoDeploy -and (-not $Preview -or $PSBoundParameters.ContainsKey('OutputDirectory'))) {
         $resolvedOutput = [IO.Path]::GetFullPath($OutputDirectory)
         New-Item -ItemType Directory -Path $resolvedOutput -Force | Out-Null
         $destination = Join-Path $resolvedOutput 'fishcreen.exe'
@@ -40,7 +35,10 @@ try {
         if ($sourceHash -ne $deployedHash) { throw 'Deployed executable hash mismatch.' }
     }
     Get-Item -LiteralPath $destination | Select-Object FullName,Length,LastWriteTime
-    if ($Launch) { Start-Process -FilePath $destination -ArgumentList '--settings' -WindowStyle Hidden }
+    if ($Launch -or $Preview) {
+        $argument = if ($Preview) { '--preview' } else { '--settings' }
+        Start-Process -FilePath $destination -ArgumentList $argument -WindowStyle Normal
+    }
 }
 finally {
     Pop-Location

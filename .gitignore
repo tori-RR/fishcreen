@@ -1,4 +1,5 @@
 # Build output
+/desktop/target/
 bin/
 obj/
 
@@ -19,7 +20,7 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
-# Rust / Tauri / frontend output
+# Previous build and design tooling
 src-tauri/target/
 src-tauri/gen/
 node_modules/

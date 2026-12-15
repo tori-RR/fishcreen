@@ -1,43 +1,28 @@
-# 开发与验证
+# 构建和验证
 
-当前程序使用 Rust + Tauri；`src/` 与 `build-legacy.ps1` 是保留的旧 C# 实现。
-
-## 环境
-
-使用已配置 Rust MSVC x64、Visual Studio C++ Build Tools、Windows SDK 和 Node.js/npm 的 PowerShell。
+Windows x64 使用 Rust stable MSVC、Visual Studio C++ Build Tools、Windows SDK 和 Git。首次构建需要从 crates.io 和 GitHub 解析锁定的依赖。fishcreen 通过 GPUI Kit 的 `gpui-fast` feature 使用 GPUI-Fast 0.1.23 和 D3D11。用 `cargo tree` 核对本次目标实际启用的后端，锁文件也包含其他平台的可选依赖。
 
 ```powershell
-npm ci
-npx playwright install chromium
+.\check.ps1 -NoBuild
+.\build.ps1 -Preview
+cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
 ```
 
-Playwright 仅是开发依赖，不进入应用运行包。也可为本次 PowerShell 会话设置 `FISHCREEN_BROWSER_CHANNEL=chrome` 或 `msedge`，使用已安装的浏览器；测试仍使用临时独立配置。
+- `check.ps1` 运行 rustfmt、核心测试和 GPUI 界面测试。省略 `-NoBuild` 会将 Release 放在新建的独立验证目录。
+- 在配置好 MSVC 的 PowerShell 中运行 `build.ps1`，默认输出到项目内的 `bin\fishcreen.exe`。用 `-OutputDirectory` 指定安装目录。已有文件会保留带时间戳的备份，若目标正在运行会停止部署。用 `-NoDeploy` 跳过部署，`-Launch` 打开实际设置。
+- `build.ps1 -Preview` 直接从构建目录打开独立预览。仅在显式指定 `-OutputDirectory` 时才会先部署到指定目录。
+- `--preview` 使用内存中的示例数据，可和日常版同时打开。不会启动托盘、读写开机项、加载亮度恢复记录或调用 DDC。关闭预览后修改丢弃。
+- `--settings` 打开实际设置，`--paused` 暂停自动调光。后者仍使用正式配置和恢复流程。日常实例运行期间，单击托盘打开设置。
+- `--diagnose` 写出诊断信息。旧版 WinForms 源码和构建脚本保留在 `src/` 和 `build-legacy.ps1`。
 
-## 一键验证
+## 界面验收
 
-```powershell
-.\check.ps1
-```
+检查默认和最小窗口的控件对齐、单区域滚动、固定操作栏、明暗主题和键盘焦点。输入数值、切换预设及开关，核对应用、保存、取消和失败后的草稿。关闭实际设置后，从托盘重开、切换模式并正常退出。
 
-入口检查前端依赖指纹，执行 TypeScript、前端状态与参数测试、构建依赖策略测试、Rust 格式与单元测试、Chromium smoke，最后进行正式优化构建。
+检查鼠标卡顿时，分开验证 UIA 调用、鼠标输入和画面更新。打开预览，点击「亮度渐变」，确认「日常模式」切到「自定义」且渐变参数禁用。最小化还原后再次点击，确认参数可用。静置几秒再操作，检查是否需要调整窗口大小才刷新。取图可能影响重绘，可在截图前独立观察不受悬停影响的区域。
 
-构建默认输出到 `D:\Apps` 下新建的验证目录，不覆盖或启动已安装的程序。可用 `-NoBuild` 仅运行检查，用 `-OutputDirectory` 指定一个尚不存在的验证目录。
+## Windows 帧唤醒补丁
 
-也可分别运行：
+`desktop/vendor/gpui-fast-windows` 来自 crates.io 的 0.1.23 发布包，省略包内 Cargo.lock，保留原许可。发布包 SHA-256 为 `990758fb623aff96f8d097d103cd41e6ad1c6538ae9399c8d3346b0b99a703ab`。本地修改在首次显示后和最小化恢复绘制回调后各调用一次 `FrameRequest::start`，防止窗口不可见时留下的 pending 请求阻止再次唤醒。升级时核对上游是否已处理这两条路径，移除 Cargo 的路径补丁后重复上述验收。
 
-```powershell
-npm run check
-npm test
-npm run test:build
-npm run test:ui
-cargo fmt --manifest-path src-tauri/Cargo.toml --check
-cargo test --manifest-path src-tauri/Cargo.toml --locked -j 1
-```
-
-浏览器入口会自动启动并关闭仅绑定 `127.0.0.1` 的预览和临时 Chromium 实例；每个 suite 独立运行。截图写入忽略的 `output/playwright/` 与 `.impeccable/review/`。
-
-## 验证边界
-
-Node 回归执行真实前端模块，但 DOM 与 IPC 使用模拟对象。Chromium 回归使用真实 DOM 和页面内 IPC fixture，不调用物理 DDC、写启动项或应用真实配置。Rust 的慢设备、取消、恢复文件和日志用例使用模拟时钟或独立临时目录。
-
-这些测试不能代替真实显示器的 DDC、热插拔、睡眠唤醒和混合 DPI 验收。CI 仅检查与构建，不部署、不创建 Release。
+自动测试使用合成数据、临时目录和无头窗口。实际 DDC、亮度恢复、热插拔、睡眠唤醒、混合 DPI 与系统启动仍需在对应硬件和桌面环境验收。

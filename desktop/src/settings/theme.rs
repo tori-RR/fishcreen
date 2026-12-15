@@ -1,0 +1,58 @@
+use crate::config::ThemeMode;
+use gpui_kit::{
+    component::{Theme, ThemeMode as Appearance},
+    px, rgb, App, Window,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+
+pub(super) fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
+    let appearance = match mode {
+        ThemeMode::Dark => Appearance::Dark,
+        ThemeMode::Light => Appearance::Light,
+        ThemeMode::System => window.appearance().into(),
+    };
+    let dark = appearance.is_dark();
+    Theme::change(appearance, Some(window), cx);
+    Theme::update(cx, |theme| {
+        let color = |night, day| rgb(if dark { night } else { day }).into();
+        theme.font_size = px(16.);
+        theme.radius = px(8.);
+        theme.radius_lg = px(14.);
+        let c = &mut theme.colors;
+        c.background = color(0x101010, 0xf7f7f7);
+        c.group_box = color(0x1c1c1c, 0xffffff);
+        c.foreground = color(0xededed, 0x222222);
+        c.muted_foreground = color(0xa6a6a6, 0x636363);
+        c.border = color(0x303030, 0xe5e5e5);
+        c.secondary = color(0x282828, 0xededed);
+        c.secondary_foreground = c.foreground;
+        c.secondary_hover = color(0x383838, 0xe1e1e1);
+        c.secondary_active = color(0x424242, 0xd6d6d6);
+        c.primary = color(0xe5e5e5, 0x2b2b2b);
+        c.primary_foreground = color(0x171717, 0xffffff);
+        c.primary_hover = color(0xffffff, 0x414141);
+        c.primary_active = color(0xcccccc, 0x161616);
+        c.ring = color(0x9ac7ff, 0x2864aa);
+        c.slider_bar = c.primary;
+        c.slider_thumb = c.primary;
+        c.switch = color(0x626262, 0x999999);
+        c.switch_thumb = c.background;
+        c.success = color(0x92c8a6, 0x347851);
+        c.danger = color(0xffb3b7, 0xa72e35);
+    });
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        if let RawWindowHandle::Win32(win) = handle.as_raw() {
+            let enabled = i32::from(dark);
+            // The HWND is borrowed from this live window. Older Windows versions ignore this hint.
+            unsafe {
+                DwmSetWindowAttribute(
+                    win.hwnd.get() as _,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as _,
+                    (&enabled as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
+}

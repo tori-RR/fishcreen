@@ -6,7 +6,7 @@ The transparent 512 × 512 canvas contains rounded rectangles, paths, clipping p
 
 ## Files
 
-- `fishcreen.svg`: source used directly by the settings panel and browser favicon.
+- `fishcreen.svg`: editable source for the window, settings header and tray.
 - `readme-header.svg`: self-contained README lockup, using the same display geometry with reduced canvas padding and a larger wordmark. It does not change the application icon. The wordmark is neutral gray for readability on both light and dark backgrounds.
 - `fishcreen.png`: 512 × 512 RGBA export from the SVG.
 - `fishcreen.ico`: Windows export with 16, 24, 32, 48, 64 and 256 px images, all 32-bit; shared by the EXE, window and tray.
@@ -15,13 +15,13 @@ The transparent 512 × 512 canvas contains rounded rectangles, paths, clipping p
 
 ## Regenerate
 
-After installing project dependencies, run:
+In a Rust MSVC development shell, run:
 
 ```powershell
 .\scripts\build-icons.ps1
 ```
 
-This uses the project's Tauri CLI to render the SVG into `src-tauri\target\svg-icon-build`, then copies its PNG and ICO exports into `assets`. Windows build resources are automatically regenerated when the ICO changes.
+The Rust icons example renders the source with resvg and encodes the Windows icon with ico. Pass `-OutputDirectory` to write a comparison set elsewhere. The header embeds the PNG and the Windows resource embeds the ICO.
 
 ## Original raster reference
 
