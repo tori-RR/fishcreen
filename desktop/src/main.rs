@@ -13,17 +13,33 @@ use config::{AppSettings, Mode};
 use engine::Engine;
 use gpui_kit::QuitMode;
 
+// The default GPUI Kit bundle contains the component icons only.
+gpui_kit::assets::icon_assets!(ExtraIcons, [Crosshair]);
+struct AppAssets;
+impl gpui_kit::AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        let mut icons = gpui_kit::assets::Assets.list(path)?;
+        icons.extend(ExtraIcons.list(path)?);
+        Ok(icons)
+    }
+}
+
 fn main() {
     native::set_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|v| v == "--preview") {
-        gpui_kit::application()
-            .with_assets(gpui_kit::assets::Assets)
-            .run(|cx| {
-                gpui_kit::init(cx);
-                settings::bind_keys(cx);
-                settings::preview(cx);
-            });
+        gpui_kit::application().with_assets(AppAssets).run(|cx| {
+            gpui_kit::init(cx);
+            settings::bind_keys(cx);
+            settings::preview(cx);
+        });
         return;
     }
     if args.iter().any(|v| v == "--diagnose") {
@@ -70,7 +86,7 @@ fn main() {
     let should_show = args.iter().any(|v| v == "--settings");
     let service = engine.clone();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
@@ -124,6 +140,15 @@ fn update_startup_preference(
 #[cfg(test)]
 mod command_tests {
     use super::*;
+
+    #[test]
+    fn picker_and_refresh_icons_are_bundled() {
+        use gpui_kit::{assets::IconName, AssetSource};
+        for icon in [IconName::Crosshair, IconName::RotateCw] {
+            let data = AppAssets.load(&icon.path()).unwrap().unwrap();
+            assert!(!data.is_empty());
+        }
+    }
 
     #[test]
     fn untouched_startup_preference_never_reads_or_writes_the_registry() {

@@ -129,6 +129,48 @@ fn settings_controls_and_failed_submission_keep_the_draft(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn crosshair_press_without_native_capture_keeps_the_draft(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let handle = cx.open_window(size(px(420.), px(2300.)), |window, cx| {
+        let mut initial = sample();
+        initial.settings.show_whitelisted_apps = true;
+        initial
+            .settings
+            .app_whitelist
+            .push(r"C:\Test\Player.exe".into());
+        let content =
+            cx.new(|cx| Settings::new(initial, false, async_channel::unbounded().0, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let button = window.find("pick-window");
+        assert!(button.visible());
+        assert!(window.find("refresh-processes").bounds().right() <= px(420.));
+        // GPUI's simulated mouse events don't take Win32 capture.
+        window.click("pick-window", cx);
+        assert!(view
+            .read(cx)
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("未捕获鼠标"));
+        assert!(view.read(cx).window_pick.is_none());
+        assert!(!view.read(cx).dirty());
+        view.update(cx, |s, cx| s.add_app(r"c:\test\PLAYER.exe".into(), cx));
+        assert!(!view.read(cx).dirty());
+        view.update(cx, |s, cx| s.add_app(r"D:\Test\Player.exe".into(), cx));
+        assert_eq!(view.read(cx).draft().app_whitelist.len(), 2);
+        assert_eq!(view.read(cx).snapshot.settings.app_whitelist.len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn process_picker_adds_once_and_keeps_the_list_when_disabled(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (sender, rx) = async_channel::unbounded();
@@ -157,6 +199,11 @@ fn process_picker_adds_once_and_keeps_the_list_when_disabled(cx: &mut TestAppCon
             );
         });
         window.render_frame(cx);
+        let crosshair = window.find("pick-window").bounds();
+        let refresh = window.find("refresh-processes").bounds();
+        assert!(window.find("process-picker").bounds().right() <= crosshair.left());
+        assert!(crosshair.right() <= refresh.left());
+        assert_eq!(crosshair.size, refresh.size);
         window.click("process-picker", cx);
         window.input("play", cx);
     })

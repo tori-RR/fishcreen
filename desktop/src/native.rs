@@ -75,6 +75,7 @@ const COVERAGE_POLL_MILLISECONDS: u32 = 100;
 
 pub mod appearance;
 pub mod apps;
+pub mod picker;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -726,6 +727,10 @@ fn application_window(window: HWND) -> bool {
 }
 
 fn visible_frame(window: HWND, overlay: HWND, bounds: &Rect) -> Option<Rect> {
+    intersection_in_overlay(bounds, &window_frame(window, overlay)?)
+}
+
+fn window_frame(window: HWND, overlay: HWND) -> Option<Rect> {
     if window.is_null()
         || window == overlay
         || unsafe { IsWindowVisible(window) } == 0
@@ -761,15 +766,12 @@ fn visible_frame(window: HWND, overlay: HWND, bounds: &Rect) -> Option<Rect> {
     {
         return None;
     }
-    intersection_in_overlay(
-        bounds,
-        &Rect {
-            left: frame.left,
-            top: frame.top,
-            right: frame.right,
-            bottom: frame.bottom,
-        },
-    )
+    Some(Rect {
+        left: frame.left,
+        top: frame.top,
+        right: frame.right,
+        bottom: frame.bottom,
+    })
 }
 
 fn overlay_region(
@@ -1722,6 +1724,34 @@ mod tests {
         assert_ne!(unsafe { GetForegroundWindow() }, window);
         overlay.hide().unwrap();
         assert_eq!(unsafe { IsWindowVisible(window) }, 0);
+    }
+
+    #[test]
+    fn picker_resolves_a_window_at_negative_coordinates_and_skips_itself() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN};
+        let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } - 4500;
+        let app = HiddenWindow::new();
+        assert_ne!(
+            unsafe {
+                SetWindowPos(
+                    app.0,
+                    HWND_TOPMOST,
+                    left,
+                    0,
+                    500,
+                    300,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            },
+            0
+        );
+        let point = (left + 100, 150);
+        let (pid, rect) = picker::application_at(point, 0).unwrap();
+        assert_eq!(pid, std::process::id());
+        assert!(rect.contains(point.0, point.1));
+        assert!(picker::application_at(point, pid).is_none());
+        unsafe { ShowWindow(app.0, SW_HIDE) };
+        assert!(picker::application_at(point, 0).is_none());
     }
 
     #[test]

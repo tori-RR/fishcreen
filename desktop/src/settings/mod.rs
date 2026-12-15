@@ -268,6 +268,7 @@ struct Settings {
     mode: Picker<Mode>,
     blackout_style: Picker<BlackoutStyle>,
     processes: Entity<SelectState<ProcessChoices>>,
+    window_pick: Option<(native::picker::WindowPicker, Task<()>)>,
     loading_processes: bool,
     appearance: Picker<ThemeMode>,
     numbers: Vec<Number>,
@@ -342,22 +343,7 @@ impl Settings {
             cx.subscribe_in(&processes, window, |this, picker, event, window, cx| {
                 if let SelectEvent::Confirm(Some(path)) = event {
                     picker.update(cx, |state, cx| state.set_selected_index(None, window, cx));
-                    let mut draft = this.draft();
-                    if this.busy || !draft.show_whitelisted_apps {
-                        return;
-                    }
-                    let key = path.to_lowercase();
-                    if draft
-                        .app_whitelist
-                        .iter()
-                        .any(|item| item.to_lowercase() == key)
-                    {
-                        this.feedback = Some("应用已在白名单中");
-                        cx.notify();
-                        return;
-                    }
-                    draft.app_whitelist.push(path.clone());
-                    this.set_whitelist(draft.app_whitelist, cx);
+                    this.add_app(path.clone(), cx);
                 }
             }),
             cx.subscribe_in(&target, window, |this, _, event, window, cx| {
@@ -460,6 +446,7 @@ impl Settings {
             mode,
             blackout_style,
             processes,
+            window_pick: None,
             loading_processes: false,
             appearance,
             numbers,
@@ -484,6 +471,85 @@ impl Settings {
     fn set_whitelist(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         self.edits.app_whitelist = (paths != self.snapshot.settings.app_whitelist).then_some(paths);
         self.changed(cx);
+    }
+
+    fn add_app(&mut self, path: String, cx: &mut Context<Self>) {
+        let mut draft = self.draft();
+        if self.busy || !draft.show_whitelisted_apps {
+            return;
+        }
+        let key = path.to_lowercase();
+        if draft
+            .app_whitelist
+            .iter()
+            .any(|item| item.to_lowercase() == key)
+        {
+            self.error = None;
+            self.feedback = Some("应用已在白名单中");
+            cx.notify();
+            return;
+        }
+        draft.app_whitelist.push(path);
+        self.set_whitelist(draft.app_whitelist, cx);
+    }
+
+    fn start_window_pick(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left || self.busy || self.window_pick.is_some() {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        self.changed(cx);
+        let picker = match native::picker::WindowPicker::start() {
+            Ok(picker) => picker,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        // Sample in screen coordinates while captured, even outside the GPUI window.
+        let task = cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let active = this.update_in(cx, |this, _, cx| {
+                let Some((picker, _)) = &mut this.window_pick else {
+                    return false;
+                };
+                match picker.update() {
+                    Ok(true) => return true,
+                    Ok(false) => {}
+                    Err(error) => this.error = Some(error),
+                }
+                this.window_pick = None;
+                cx.notify();
+                false
+            });
+            if !matches!(active, Ok(true)) {
+                break;
+            }
+        });
+        self.window_pick = Some((picker, task));
+    }
+
+    fn finish_window_pick(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((picker, _)) = self.window_pick.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        cx.notify();
+        if event.button == MouseButton::Left {
+            match picker.finish() {
+                Ok(Some(path)) => self.add_app(path, cx),
+                Ok(None) => self.feedback = Some("按住准星拖到目标窗口，松开添加"),
+                Err(error) => self.error = Some(error),
+            }
+        }
     }
 
     fn refresh_processes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -644,7 +710,7 @@ impl Settings {
         }
     }
     fn apply(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || window.has_active_dialog(cx) {
+        if self.busy || self.window_pick.is_some() || window.has_active_dialog(cx) {
             return;
         }
         // A keyboard shortcut can arrive before the input's deferred Change event.

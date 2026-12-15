@@ -279,6 +279,20 @@ impl Settings {
                         ),
                     )
                     .child(
+                        div()
+                            .flex_shrink_0()
+                            .capture_any_mouse_down(cx.listener(Self::start_window_pick))
+                            .child(
+                                Button::new("pick-window")
+                                    .icon(gpui_kit::assets::IconName::Crosshair)
+                                    .accessibility_label("拾取窗口添加应用")
+                                    .tooltip(
+                                        "按住准星拖到目标窗口，松开添加到白名单\nEsc 或右键取消",
+                                    )
+                                    .disabled(self.busy),
+                            ),
+                    )
+                    .child(
                         Button::new("refresh-processes")
                             .icon(IconName::RotateCw)
                             .accessibility_label("刷新进程列表")
@@ -520,6 +534,14 @@ impl Render for Settings {
             .key_context("Fishcreen")
             .track_focus(&self.focus)
             .tab_group()
+            .capture_any_mouse_up(cx.listener(Self::finish_window_pick))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_window_pick))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.window_pick.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Apply, window, cx| this.apply(false, window, cx)))
             .size_full()
             .bg(cx.theme().background)
