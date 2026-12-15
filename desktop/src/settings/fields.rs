@@ -91,8 +91,10 @@ pub(super) const FIELDS: [Spec; 8] = [
 ];
 
 impl Spec {
-    pub fn enabled(&self, p: &Profile) -> bool {
+    pub fn enabled(&self, p: &Profile, hardware_dimming: bool) -> bool {
         match self.field {
+            Idle | Uncover => true,
+            _ if !hardware_dimming => false,
             Fade => p.brightness_fade_enabled,
             FadeFrames | Exponent => {
                 p.brightness_fade_enabled && p.brightness_fade_duration_milliseconds > 0

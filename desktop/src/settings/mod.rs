@@ -156,6 +156,7 @@ pub struct Edits {
     target: Option<String>,
     mode: Option<Mode>,
     profile: Option<Profile>,
+    hardware_dimming: Option<bool>,
     active: Option<bool>,
     show_whitelisted_apps: Option<bool>,
     app_whitelist: Option<Vec<String>>,
@@ -173,6 +174,9 @@ impl Edits {
         }
         if let Some(profile) = &self.profile {
             base.custom_profile.clone_from(profile);
+        }
+        if let Some(enabled) = self.hardware_dimming {
+            base.hardware_dimming_enabled = enabled;
         }
         if let Some(active) = self.active {
             base.show_active_window = active;
@@ -661,7 +665,7 @@ impl Settings {
                 n.slider
                     .update(cx, |state, cx| state.set_value(ticks, window, cx));
             }
-            if !n.spec.enabled(&p) {
+            if !n.spec.enabled(&p, draft.hardware_dimming_enabled) {
                 n.pending = false;
             }
             let text = n.spec.display(&p);
@@ -714,9 +718,10 @@ impl Settings {
             return;
         }
         // A keyboard shortcut can arrive before the input's deferred Change event.
-        let profile = Self::profile(&self.draft());
+        let draft = self.draft();
+        let profile = Self::profile(&draft);
         for n in &mut self.numbers {
-            n.pending = n.spec.enabled(&profile)
+            n.pending = n.spec.enabled(&profile, draft.hardware_dimming_enabled)
                 && n.input.read(cx).value().as_ref() != n.spec.display(&profile);
         }
         for spec in &FIELDS {
@@ -735,7 +740,7 @@ impl Settings {
         }
         let reset = matches!(op, Operation::Apply(_));
         let message = match &op {
-            Operation::Restore => "已请求恢复亮度",
+            Operation::Restore => "已请求恢复屏幕",
             Operation::Confirm { .. } => "已恢复原屏幕亮度",
             _ => "设置已保存",
         };

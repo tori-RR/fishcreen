@@ -400,6 +400,9 @@ impl Controller {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .settings = settings;
+                            if !this.may_need_restore {
+                                this.status(mode_status(this.settings.mode));
+                            }
                             this.refresh_monitors();
                             let _ = reply.send(Ok(()));
                         }
@@ -572,17 +575,17 @@ impl Controller {
                 .as_millis() as u64
         };
         let idle_ms = now.duration_since(self.last_movement).as_millis() as u64;
-        let intent = desired_brightness(self.settings.mode, inside, outside_ms, idle_ms, &profile);
-        if let Some(intent) = intent {
+        let actions = cursor_actions(&self.settings, inside, outside_ms, idle_ms, &profile);
+        if let Some(intent) = actions.brightness {
             self.transition(intent, false, false);
         }
         if self.settings.mode == Mode::Movie {
             if inside {
                 self.begin_overlay_recovery(now);
-            } else if outside_ms >= profile.leave_delay_milliseconds as u64 {
+            } else if actions.blackout {
                 self.overlay_animation.set_target(1.0, Duration::ZERO, now);
             }
-        } else if idle_ms >= profile.idle_blackout_milliseconds as u64 {
+        } else if actions.blackout {
             let duration = profile.blackout_style.close_duration();
             let threshold = self.last_movement
                 + Duration::from_millis(profile.idle_blackout_milliseconds as u64);
@@ -603,7 +606,9 @@ impl Controller {
         if intent == BrightnessIntent::Dimmed {
             self.may_need_restore = true;
         }
-        if self.may_need_restore || force {
+        // A forced transition cancels in-flight work even when dimming is now off.
+        // Only send a restore if a dim was attempted or a recovery record exists.
+        if self.may_need_restore {
             self.queue_brightness();
         }
     }
@@ -855,25 +860,36 @@ fn cursor_sampling_allowed(mode: Mode, suspended: bool, confirming_recovery: boo
     mode != Mode::Off && !suspended && !confirming_recovery
 }
 
-fn desired_brightness(
-    mode: Mode,
+struct CursorActions {
+    brightness: Option<BrightnessIntent>,
+    blackout: bool,
+}
+
+fn cursor_actions(
+    settings: &AppSettings,
     inside: bool,
     outside_ms: u64,
     idle_ms: u64,
     profile: &Profile,
-) -> Option<BrightnessIntent> {
-    if mode == Mode::Off {
-        return Some(BrightnessIntent::Restored);
-    }
-    if mode != Mode::Movie && idle_ms >= profile.idle_blackout_milliseconds as u64 {
-        return Some(BrightnessIntent::Dimmed);
-    }
-    if inside {
-        Some(BrightnessIntent::Restored)
-    } else if outside_ms >= profile.leave_delay_milliseconds as u64 {
+) -> CursorActions {
+    let away = !inside && outside_ms >= u64::from(profile.leave_delay_milliseconds);
+    let blackout = match settings.mode {
+        Mode::Off => false,
+        Mode::Movie => away,
+        Mode::Daily | Mode::Custom => idle_ms >= u64::from(profile.idle_blackout_milliseconds),
+    };
+    let brightness = if !settings.hardware_dimming_enabled || settings.mode == Mode::Off {
+        None
+    } else if away || blackout {
         Some(BrightnessIntent::Dimmed)
+    } else if inside {
+        Some(BrightnessIntent::Restored)
     } else {
         None
+    };
+    CursorActions {
+        brightness,
+        blackout,
     }
 }
 
@@ -1562,27 +1578,57 @@ mod tests {
 
     #[test]
     fn mouse_on_main_only_wakes_overlay_not_hardware() {
-        let profile = Profile::daily();
+        let settings = AppSettings::default();
+        let profile = settings.get_effective_profile();
         assert_eq!(
-            desired_brightness(Mode::Daily, false, 20_000, 0, &profile),
+            cursor_actions(&settings, false, 20_000, 0, &profile).brightness,
             Some(BrightnessIntent::Dimmed)
         );
         assert_eq!(
-            desired_brightness(Mode::Daily, true, 0, 0, &profile),
+            cursor_actions(&settings, true, 0, 0, &profile).brightness,
             Some(BrightnessIntent::Restored)
         );
         assert_eq!(
-            desired_brightness(Mode::Daily, true, 0, 30_000, &profile),
+            cursor_actions(&settings, true, 0, 30_000, &profile).brightness,
             Some(BrightnessIntent::Dimmed)
         );
+        let movie = AppSettings {
+            mode: Mode::Movie,
+            ..Default::default()
+        };
         assert_eq!(
-            desired_brightness(Mode::Movie, true, 0, 30_000, &profile),
+            cursor_actions(&movie, true, 0, 30_000, &profile).brightness,
             Some(BrightnessIntent::Restored)
         );
         assert_eq!(
-            desired_brightness(Mode::Daily, false, 1499, 0, &profile),
+            cursor_actions(&settings, false, 1499, 0, &profile).brightness,
             None
         );
+    }
+
+    #[test]
+    fn disabling_hardware_only_suppresses_brightness_actions() {
+        for mode in [Mode::Daily, Mode::Custom, Mode::Movie, Mode::Off] {
+            let settings = AppSettings {
+                mode,
+                hardware_dimming_enabled: false,
+                ..Default::default()
+            };
+            let profile = settings.get_effective_profile();
+            let idle = u64::from(profile.idle_blackout_milliseconds);
+            let delay = u64::from(profile.leave_delay_milliseconds);
+            for (inside, outside_ms, idle_ms, blackout) in [
+                (true, 0, 0, false),
+                (false, delay - 1, 0, false),
+                (false, delay, 0, mode == Mode::Movie),
+                (true, 0, idle, matches!(mode, Mode::Daily | Mode::Custom)),
+                (false, delay, idle, mode != Mode::Off),
+            ] {
+                let actions = cursor_actions(&settings, inside, outside_ms, idle_ms, &profile);
+                assert_eq!(actions.brightness, None);
+                assert_eq!(actions.blackout, blackout);
+            }
+        }
     }
 
     #[test]

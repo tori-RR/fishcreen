@@ -49,32 +49,48 @@ fn row(label: &'static str, detail: Option<Div>, control: impl IntoElement, stac
         .child(control)
 }
 
+fn section_title(icon: IconName, title: &'static str, cx: &App) -> Div {
+    h_flex()
+        .gap_2()
+        .pl_1()
+        .text_color(cx.theme().muted_foreground)
+        .child(Icon::new(icon).small())
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+}
+
+fn rows_with_dividers(rows: Vec<Div>, cx: &App) -> Div {
+    v_flex().children(
+        rows.into_iter()
+            .enumerate()
+            .map(|(ix, row)| row.when(ix != 0, |e| e.border_t_1().border_color(cx.theme().border))),
+    )
+}
+
+fn card(rows: Vec<Div>, cx: &App) -> Div {
+    rows_with_dividers(rows, cx)
+        .px_4()
+        .bg(cx.theme().group_box)
+        .rounded(cx.theme().radius_lg)
+}
+
+fn subsection(title: &'static str, rows: Vec<Div>, cx: &App) -> Div {
+    v_flex()
+        .pt_3()
+        .child(hint(title, cx).font_weight(FontWeight::SEMIBOLD))
+        .child(rows_with_dividers(rows, cx))
+}
+
 fn section(icon: IconName, title: &'static str, rows: Vec<Div>, cx: &App) -> Div {
     v_flex()
         .gap_2()
         .flex_shrink_0()
-        .child(
-            h_flex()
-                .gap_2()
-                .pl_1()
-                .text_color(cx.theme().muted_foreground)
-                .child(Icon::new(icon).small())
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                ),
-        )
-        .child(
-            v_flex()
-                .px_4()
-                .bg(cx.theme().group_box)
-                .rounded(cx.theme().radius_lg)
-                .children(rows.into_iter().enumerate().map(|(ix, row)| {
-                    row.when(ix != 0, |e| e.border_t_1().border_color(cx.theme().border))
-                })),
-        )
+        .child(section_title(icon, title, cx))
+        .child(card(rows, cx))
 }
 
 impl Settings {
@@ -342,7 +358,7 @@ impl Settings {
         let number = |field: Field| {
             let n = &self.numbers[field as usize];
             let spec = n.spec;
-            let enabled = spec.enabled(&p);
+            let enabled = spec.enabled(&p, draft.hardware_dimming_enabled);
             let disabled = self.busy || !enabled;
             row(
                 spec.label,
@@ -401,41 +417,60 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section(
-                        IconName::Sun,
-                        "失焦渐暗",
-                        vec![
-                            number(Field::Leave),
-                            toggle(
-                                "fade-enabled",
-                                "亮度渐变",
-                                p.brightness_fade_enabled,
-                                |this, v, window, cx| {
-                                    let mut profile = Self::profile(&this.draft());
-                                    profile.brightness_fade_enabled = v;
-                                    this.custom(profile, window, cx);
-                                },
-                            ),
-                            number(Field::Fade),
-                            number(Field::FadeFrames),
-                            number(Field::Exponent),
-                        ],
-                        cx,
-                    ))
+                    .flex_shrink_0()
                     .child(
-                        hint(
+                        h_flex()
+                            .justify_between()
+                            .pr_4()
+                            .child(section_title(IconName::Sun, "硬件调光", cx))
+                            .child(
+                                Switch::new("hardware-dimming")
+                                    .accessibility_label("硬件调光")
+                                    .checked(draft.hardware_dimming_enabled)
+                                    .disabled(self.busy)
+                                    .on_change(cx.listener(|this, checked, window, cx| {
+                                        this.edits.hardware_dimming = (*checked
+                                            != this.snapshot.settings.hardware_dimming_enabled)
+                                            .then_some(*checked);
+                                        this.sync(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(draft.hardware_dimming_enabled, |group| {
+                        let dimming = subsection(
+                            "失焦渐暗",
+                            vec![
+                                number(Field::Leave),
+                                toggle(
+                                    "fade-enabled",
+                                    "亮度渐变",
+                                    p.brightness_fade_enabled,
+                                    |this, v, window, cx| {
+                                        let mut profile = Self::profile(&this.draft());
+                                        profile.brightness_fade_enabled = v;
+                                        this.custom(profile, window, cx);
+                                    },
+                                ),
+                                number(Field::Fade),
+                                number(Field::FadeFrames),
+                                number(Field::Exponent),
+                            ],
+                            cx,
+                        );
+                        let recovery = subsection(
+                            "亮度恢复",
+                            vec![number(Field::Restore), number(Field::RestoreFrames)],
+                            cx,
+                        );
+                        let note = hint(
                             "硬件亮度通过 DDC 控制。帧数较高时，显示器响应可能延长实际过渡时间。",
                             cx,
-                        )
-                        .px_1(),
-                    ),
+                        );
+                        group
+                            .child(card(vec![dimming, recovery], cx))
+                            .child(note.px_1())
+                    }),
             )
-            .child(section(
-                IconName::RotateCw,
-                "亮度恢复",
-                vec![number(Field::Restore), number(Field::RestoreFrames)],
-                cx,
-            ))
             .child(section(
                 IconName::Moon,
                 "空闲熄屏",

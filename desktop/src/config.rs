@@ -99,6 +99,7 @@ pub struct AppSettings {
     pub target_stable_id: String,
     pub mode: Mode,
     pub theme_mode: ThemeMode,
+    pub hardware_dimming_enabled: bool,
     pub show_active_window: bool,
     pub show_whitelisted_apps: bool,
     // Keep local executable paths in settings.txt, out of exported diagnostics.
@@ -113,6 +114,7 @@ impl Default for AppSettings {
             target_stable_id: "DELA0E7".into(),
             mode: Mode::Daily,
             theme_mode: ThemeMode::Dark,
+            hardware_dimming_enabled: true,
             show_active_window: false,
             show_whitelisted_apps: false,
             app_whitelist: Vec::new(),
@@ -195,6 +197,9 @@ fn parse_settings(text: &str) -> AppSettings {
             "dark" => ThemeMode::Dark,
             _ => ThemeMode::System,
         };
+    }
+    if let Some(value) = get(&["HardwareDimmingEnabled"]).and_then(parse_bool) {
+        settings.hardware_dimming_enabled = value;
     }
     if let Some(value) = get(&["ShowActiveWindow"]).and_then(parse_bool) {
         settings.show_active_window = value;
@@ -308,7 +313,7 @@ fn settings_text(settings: &AppSettings) -> String {
     format!(
         concat!(
             "TargetStableId={}\r\nMode={:?}\r\nThemeMode={:?}\r\n",
-            "ShowActiveWindow={}\r\n",
+            "HardwareDimmingEnabled={}\r\nShowActiveWindow={}\r\n",
             "ShowWhitelistedApps={}\r\nAppWhitelist={}\r\n",
             "CustomLeaveDelayMilliseconds={}\r\nCustomIdleBlackoutMilliseconds={}\r\n",
             "CustomBlackoutRecoveryMilliseconds={}\r\nCustomBrightnessRecoveryMilliseconds={}\r\n",
@@ -320,6 +325,7 @@ fn settings_text(settings: &AppSettings) -> String {
         settings.target_stable_id,
         settings.mode,
         settings.theme_mode,
+        settings.hardware_dimming_enabled,
         settings.show_active_window,
         settings.show_whitelisted_apps,
         serde_json::to_string(&settings.app_whitelist).expect("string list is JSON serializable"),
@@ -521,6 +527,29 @@ mod tests {
             parse_settings("Mode=Custom\n").custom_profile,
             Profile::daily()
         );
+    }
+
+    #[test]
+    fn hardware_dimming_defaults_on_and_stays_off_across_modes() {
+        for text in [
+            "",
+            "movie\r\n",
+            "Mode=Custom\nHardwareDimmingEnabled=invalid",
+        ] {
+            assert!(parse_settings(text).hardware_dimming_enabled);
+        }
+        assert!(
+            serde_json::from_str::<AppSettings>("{}")
+                .unwrap()
+                .hardware_dimming_enabled
+        );
+        let mut settings = parse_settings("HardwareDimmingEnabled=False\n");
+        assert!(!settings.hardware_dimming_enabled);
+        settings.custom_profile.brightness_fade_frames = 41;
+        for mode in [Mode::Movie, Mode::Off, Mode::Custom, Mode::Daily] {
+            settings.mode = mode;
+            assert_eq!(parse_settings(&settings_text(&settings)), settings);
+        }
     }
 
     #[test]

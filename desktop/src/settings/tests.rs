@@ -62,6 +62,42 @@ fn applying_only_edited_fields_preserves_new_tray_state() {
 }
 
 #[gpui_kit::test]
+fn hardware_switch_collapses_only_dimming_and_preserves_the_profile(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let handle = cx.open_window(size(px(572.), px(1900.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        Root::new(content, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("hardware-dimming").checked(), Some(true));
+        let expanded = window.find("active").bounds().top();
+        window.click("hardware-dimming", cx);
+        assert_eq!(window.find("hardware-dimming").checked(), Some(false));
+        assert!(window.find("active").bounds().top() < expanded);
+        window.click("hardware-dimming", cx);
+        assert_eq!(window.find("fade-enabled").checked(), Some(true));
+        assert_eq!(window.find("apply").disabled(), Some(true));
+        window.click("hardware-dimming", cx);
+        window.click("active", cx);
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), _) = rx.try_recv().unwrap() else {
+        panic!("expected hardware dimming update");
+    };
+    let mut latest = sample().settings;
+    latest.mode = Mode::Movie;
+    latest.custom_profile.brightness_recovery_frames = 17;
+    let applied = edits.merge(latest.clone());
+    assert!(!applied.hardware_dimming_enabled);
+    assert!(applied.show_active_window);
+    assert_eq!(applied.mode, latest.mode);
+    assert_eq!(applied.custom_profile, latest.custom_profile);
+}
+
+#[gpui_kit::test]
 fn settings_controls_and_failed_submission_keep_the_draft(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(bind_keys);
