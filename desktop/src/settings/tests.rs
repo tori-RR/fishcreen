@@ -74,13 +74,16 @@ fn monitor_indicator_tracks_applied_mode_independently_of_ddc(cx: &mut TestAppCo
     cx.update_window(handle.into(), |_, window, cx| {
         let view = view.unwrap();
         window.render_frame(cx);
+        let live = window.find("live-status");
+        assert!(live.bounds().right() < window.find("cancel").bounds().left());
+        assert!(live.bounds().top() > window.find("cancel").bounds().top() - px(5.));
         let badge = window.find("screen-ddc").bounds();
         let screen = window.find("monitor").bounds();
         assert!(badge.right() < screen.left() && badge.top() < screen.bottom());
         window.click("screen-enabled", cx);
         assert_eq!(
             window.find("monitor").value(),
-            Some("Dell S2417DG · 运行模式已生效 · DDC 可用")
+            Some("Dell S2417DG · 1440 × 2560 · 副屏 · 运行模式已生效 · DDC 可用")
         );
         let mut next = sample();
         next.settings.enabled = false;
@@ -88,15 +91,16 @@ fn monitor_indicator_tracks_applied_mode_independently_of_ddc(cx: &mut TestAppCo
         window.render_frame(cx);
         assert_eq!(
             window.find("monitor").value(),
-            Some("Dell S2417DG · 运行模式未生效 · DDC 可用")
+            Some("Dell S2417DG · 1440 × 2560 · 副屏 · 运行模式未生效 · DDC 可用")
         );
+        assert_eq!(window.find("live-status").label(), Some("此屏幕已停用"));
         let mut next = sample();
         next.monitors[0].ddc_brightness = Some(false);
         view.update(cx, |s, cx| s.refresh(next, false, false, window, cx));
         window.render_frame(cx);
         assert_eq!(
             window.find("monitor").value(),
-            Some("Dell S2417DG · 运行模式已生效 · DDC 不可用")
+            Some("Dell S2417DG · 1440 × 2560 · 副屏 · 运行模式已生效 · DDC 不可用")
         );
     })
     .unwrap();

@@ -319,14 +319,48 @@ struct ScreenChoice {
     id: String,
     label: SharedString,
     active: bool,
+    info: ScreenInfo,
+}
+
+#[derive(Clone)]
+struct ScreenInfo {
+    detail: SharedString,
     ddc: Option<bool>,
+}
+
+impl ScreenInfo {
+    fn new(monitor: Option<&Monitor>) -> Self {
+        let detail = monitor.map_or_else(
+            || "未连接".into(),
+            |m| {
+                let b = &m.bounds;
+                format!(
+                    "{} × {} · {}",
+                    b.right - b.left,
+                    b.bottom - b.top,
+                    if m.primary { "主屏" } else { "副屏" }
+                )
+                .into()
+            },
+        );
+        Self {
+            detail,
+            ddc: monitor.and_then(|m| m.ddc_brightness),
+        }
+    }
+}
+
+fn screen_active(settings: &AppSettings, id: &str) -> bool {
+    settings
+        .find_screen(id)
+        .is_some_and(|s| s.enabled && s.mode != Mode::Off)
 }
 
 impl SelectItem for ScreenChoice {
     type Value = String;
 
     fn title(&self) -> SharedString {
-        let status = match self.ddc {
+        let status = match self.info.ddc {
             Some(true) => "DDC 可用",
             Some(false) => "DDC 不可用",
             None => "DDC 未确认",
@@ -336,7 +370,7 @@ impl SelectItem for ScreenChoice {
         } else {
             "运行模式未生效"
         };
-        format!("{} · {mode} · {status}", self.label).into()
+        format!("{} · {} · {mode} · {status}", self.label, self.info.detail).into()
     }
 
     fn value(&self) -> &String {
@@ -347,8 +381,8 @@ impl SelectItem for ScreenChoice {
         Some(self.clone().into_any_element())
     }
 
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        self.clone()
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.menu_row(cx)
     }
 }
 
@@ -361,16 +395,11 @@ fn targets(monitors: &[Monitor], settings: &AppSettings) -> Vec<ScreenChoice> {
             if monitors.iter().filter(|other| other.name == m.name).count() > 1 {
                 label.push_str(&format!(" · {}", m.gdi_name.trim_start_matches(r"\\.\")));
             }
-            if m.primary {
-                label.push_str("（主屏）");
-            }
             ScreenChoice {
                 id: m.stable_id.clone(),
                 label: label.into(),
-                active: settings
-                    .find_screen(&m.stable_id)
-                    .is_some_and(|s| s.enabled && s.mode != Mode::Off),
-                ddc: m.ddc_brightness,
+                active: screen_active(settings, &m.stable_id),
+                info: ScreenInfo::new(Some(m)),
             }
         })
         .collect();
@@ -384,7 +413,7 @@ fn targets(monitors: &[Monitor], settings: &AppSettings) -> Vec<ScreenChoice> {
             id: target.clone(),
             label: "未连接或需重新绑定".into(),
             active: false,
-            ddc: None,
+            info: ScreenInfo::new(None),
         });
     }
     choices
@@ -416,7 +445,7 @@ struct Settings {
     sender: Sender<Event>,
     busy: bool,
     error: Option<String>,
-    feedback: Option<&'static str>,
+    feedback: Option<(&'static str, Task<()>)>,
     logo: Arc<Image>,
     focus: FocusHandle,
     scroll: scroll::SettingsScroll,
@@ -632,7 +661,7 @@ impl Settings {
             .any(|item| item.to_lowercase() == key)
         {
             self.error = None;
-            self.feedback = Some("应用已在白名单中");
+            self.show_feedback("应用已在白名单中", cx);
             cx.notify();
             return;
         }
@@ -693,7 +722,7 @@ impl Settings {
         if event.button == MouseButton::Left {
             match picker.finish() {
                 Ok(Some(path)) => self.add_app(path, cx),
-                Ok(None) => self.feedback = Some("按住准星拖到目标窗口，松开添加"),
+                Ok(None) => self.show_feedback("按住准星拖到目标窗口，松开添加", cx),
                 Err(error) => self.error = Some(error),
             }
         }
@@ -739,6 +768,18 @@ impl Settings {
             || self.edits.startup.is_some()
             || self.numbers.iter().any(|n| n.pending)
     }
+    fn show_feedback(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        let expire = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.feedback = None;
+                cx.notify();
+            });
+        });
+        self.feedback = Some((message, expire));
+        cx.notify();
+    }
+
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         self.feedback = None;
@@ -1059,7 +1100,7 @@ impl Settings {
                             }
                         }
                         this.refresh(snapshot, startup, reset, window, cx);
-                        this.feedback = Some(message);
+                        this.show_feedback(message, cx);
                         if close {
                             window.remove_window();
                         }

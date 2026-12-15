@@ -13,6 +13,18 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 
+fn status_dot(active: bool, cx: &App) -> Div {
+    div()
+        .size_1p5()
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(if active {
+            cx.theme().success
+        } else {
+            rgb(0x808080).into()
+        })
+}
+
 impl RenderOnce for ScreenChoice {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         h_flex()
@@ -20,18 +32,44 @@ impl RenderOnce for ScreenChoice {
             .max_w_full()
             .min_w_0()
             .gap_2()
-            .child(
-                div()
-                    .size_1p5()
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(if self.active {
-                        cx.theme().success
-                    } else {
-                        rgb(0x808080).into()
-                    }),
-            )
+            .child(status_dot(self.active, cx))
             .child(HoverLabel(self.label))
+    }
+}
+
+impl ScreenChoice {
+    pub(super) fn menu_row(&self, cx: &App) -> impl IntoElement {
+        v_flex()
+            .w(rems(46.))
+            .max_w_full()
+            .min_w_0()
+            .gap_0p5()
+            .child(self.clone())
+            .child(self.info.line(true, cx).pl(rems(0.875)))
+    }
+}
+
+impl ScreenInfo {
+    fn line(&self, in_menu: bool, cx: &App) -> Div {
+        let ddc = self.ddc == Some(true);
+        let badge = h_flex()
+            .id(if in_menu { "menu-ddc" } else { "screen-ddc" })
+            .flex_shrink_0()
+            .gap_1()
+            .text_xs()
+            .text_color(if ddc { rgb(0xffffff) } else { rgb(0x555555) })
+            .when(!cx.theme().is_dark() && ddc, |e| {
+                e.bg(rgb(0x565656)).px_1().rounded_sm()
+            })
+            .child(Icon::new(gpui_kit::assets::IconName::Cpu).size(rems(0.875)))
+            .child("DDC")
+            .test_support();
+        h_flex()
+            .gap_x_2()
+            .gap_y_1()
+            .when(!in_menu, |e| e.flex_wrap())
+            .child(hint(self.detail.clone(), cx).flex_shrink_0())
+            .child(badge)
     }
 }
 
@@ -43,7 +81,7 @@ fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.into())
 }
 
-fn header_status(status: &str) -> &str {
+fn short_status(status: &str) -> &str {
     match status {
         "正在降低目标屏幕亮度…" => "正在降低亮度…",
         "正在恢复目标屏幕亮度…" => "正在恢复亮度…",
@@ -111,50 +149,25 @@ fn section(icon: IconName, title: &'static str, rows: Vec<Div>, cx: &App) -> Div
 
 impl Settings {
     fn header(&self, cx: &Context<Self>) -> Div {
-        let status = if !self.snapshot.settings.enabled {
-            "此屏幕已停用"
-        } else {
-            self.snapshot
-                .screen_status
-                .get(&self.snapshot.settings.target_stable_id)
-                .unwrap_or(&self.snapshot.status)
-        };
         h_flex()
             .flex_shrink_0()
             .gap_3()
             .py_5()
-            .child(img(self.logo.clone()).size_11().flex_shrink_0())
+            .child(img(self.logo.clone()).size_12().flex_shrink_0())
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
+                    .gap_3()
+                    .items_end()
                     .child(
-                        h_flex()
-                            .gap_3()
-                            .items_baseline()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("fishcreen"),
-                            )
-                            .child(hint(env!("CARGO_PKG_VERSION"), cx)),
+                        div()
+                            .text_size(rems(1.75))
+                            .line_height(rems(1.75))
+                            .font_weight(FontWeight::BOLD)
+                            .child("fishcreen"),
                     )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .id("live-status")
-                            .role(Role::Status)
-                            .child(
-                                div()
-                                    .size_1p5()
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(cx.theme().success),
-                            )
-                            .child(hint(header_status(status).to_owned(), cx)),
-                    ),
+                    .child(hint(env!("CARGO_PKG_VERSION"), cx)),
             )
             .child(
                 Button::new("restore")
@@ -175,41 +188,9 @@ impl Settings {
             .monitors
             .iter()
             .find(|m| m.stable_id.eq_ignore_ascii_case(&draft.target_stable_id));
-        let detail = monitor.map_or_else(
-            || "未连接".to_owned(),
-            |m| {
-                let b = &m.bounds;
-                format!(
-                    "{} × {} · {}",
-                    b.right - b.left,
-                    b.bottom - b.top,
-                    if m.primary { "主屏" } else { "副屏" }
-                )
-            },
-        );
-        let ddc = monitor.and_then(|m| m.ddc_brightness) == Some(true);
-        let badge = h_flex()
-            .id("screen-ddc")
-            .flex_shrink_0()
-            .gap_1()
-            .text_xs()
-            .text_color(if ddc { rgb(0xffffff) } else { rgb(0x555555) })
-            .when(!cx.theme().is_dark() && ddc, |e| {
-                e.bg(rgb(0x565656)).px_1().rounded_sm()
-            })
-            .child(Icon::new(gpui_kit::assets::IconName::Cpu).size(rems(0.875)))
-            .child("DDC")
-            .test_support();
         let mut rows = vec![row(
             "选择屏幕",
-            Some(
-                h_flex()
-                    .flex_wrap()
-                    .gap_x_2()
-                    .gap_y_1()
-                    .child(hint(detail, cx).flex_shrink_0())
-                    .child(badge),
-            ),
+            Some(ScreenInfo::new(monitor).line(false, cx)),
             h_flex()
                 .w(width)
                 .flex_shrink_0()
@@ -219,6 +200,7 @@ impl Settings {
                         Select::new(&self.monitor)
                             .id("monitor")
                             .accessibility_label("选择屏幕")
+                            .when(compact, |e| e.menu_width(rems(16.5)))
                             .w_full()
                             .disabled(self.busy || self.preset_edit.is_some()),
                     ),
@@ -232,7 +214,7 @@ impl Settings {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.changed(cx);
                             if this.sender.try_send(Event::ProbeDdc).is_ok() {
-                                this.feedback = Some("已请求检测 DDC");
+                                this.show_feedback("已请求检测 DDC", cx);
                             } else {
                                 this.error = Some("调光核心未响应".into());
                             }
@@ -345,12 +327,32 @@ impl Settings {
 
     fn footer(&self, compact: bool, cx: &Context<Self>) -> Div {
         let dirty = self.dirty();
-        let status = if self.busy {
-            "处理中…"
-        } else if dirty {
-            "有未应用的修改"
+        let settings = &self.snapshot.settings;
+        let id = &settings.target_stable_id;
+        let connected = self
+            .snapshot
+            .monitors
+            .iter()
+            .any(|m| m.stable_id.eq_ignore_ascii_case(id));
+        let active = connected && screen_active(settings, id);
+        let status = if !connected {
+            "此屏幕未连接"
+        } else if !active {
+            "此屏幕已停用"
         } else {
-            self.feedback.unwrap_or("设置已保存")
+            short_status(
+                self.snapshot
+                    .screen_status
+                    .get(id)
+                    .unwrap_or(&self.snapshot.status),
+            )
+        };
+        let notice = if self.busy {
+            Some("处理中…")
+        } else if dirty {
+            Some("有未应用的修改")
+        } else {
+            self.feedback.as_ref().map(|(message, _)| *message)
         };
         let w = if compact { rems(3.875) } else { rems(4.75) };
         v_flex()
@@ -365,19 +367,35 @@ impl Settings {
                         .child(error.clone()),
                 )
             })
-            .when(dirty && self.feedback.is_some(), |e| {
-                e.child(hint(self.feedback.unwrap(), cx))
-            })
+            .when_some(
+                self.feedback.as_ref().filter(|_| dirty),
+                |e, (message, _)| e.child(hint(*message, cx)),
+            )
             .child(
                 h_flex()
                     .gap_2()
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
                             .min_w_0()
-                            .id("save-status")
-                            .role(Role::Status)
-                            .child(hint(status, cx)),
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .id("live-status")
+                                    .role(Role::Status)
+                                    .aria_label(status.to_owned())
+                                    .child(status_dot(active, cx))
+                                    .child(hint(status.to_owned(), cx).min_w_0())
+                                    .test_support(),
+                            )
+                            .when_some(notice, |e, message| {
+                                e.child(
+                                    hint(message, cx)
+                                        .id("save-status")
+                                        .role(Role::Status)
+                                        .test_support(),
+                                )
+                            }),
                     )
                     .child(
                         Button::new("cancel")
@@ -881,10 +899,10 @@ impl Render for Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::header_status;
+    use super::short_status;
 
     #[test]
-    fn header_shortens_brightness_updates_and_keeps_other_messages() {
+    fn footer_shortens_brightness_updates_and_keeps_other_messages() {
         for (status, display) in [
             ("正在降低目标屏幕亮度…", "正在降低亮度…"),
             ("目标屏幕已调至最低亮度", "已调至最低亮度"),
@@ -895,7 +913,7 @@ mod tests {
                 "未找到已选择的屏幕，已暂停自动暗屏",
             ),
         ] {
-            assert_eq!(header_status(status), display);
+            assert_eq!(short_status(status), display);
         }
     }
 }

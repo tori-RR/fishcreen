@@ -113,12 +113,30 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             cx.set_reduce_motion(false);
             window.render_frame(cx);
+            assert!(window.find_all("menu-ddc").is_empty());
             window.click("monitor", cx);
-            window.hover(LONG, cx);
-            window.render_frame(cx);
-            assert!(window.find("hover-scroll-text").visible());
         })
         .unwrap();
+        // Wait for the popup's own entrance animation before measuring the rows.
+        cx.executor().advance_clock(Duration::from_millis(500));
+        let badges = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.hover(LONG, cx);
+                window.render_frame(cx);
+                assert!(window.find("hover-scroll-text").visible());
+                let badges = window.find_all("menu-ddc");
+                assert_eq!(badges.len(), 4);
+                let name = window.find(LONG).bounds();
+                assert!(badges.iter().any(|b| {
+                    b.visible()
+                        && b.bounds().top() >= name.bottom()
+                        && b.bounds().bottom() < window.find("显示器 3").bounds().top()
+                        && b.bounds().right() <= name.right()
+                }));
+                badges.into_iter().map(|b| b.bounds()).collect::<Vec<_>>()
+            })
+            .unwrap();
         cx.executor().advance_clock(Duration::from_millis(1600));
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -126,6 +144,14 @@ mod tests {
             let clip = window.find(LONG).bounds();
             assert!(text.left() < clip.left() - px(30.), "{text:?} vs {clip:?}");
             assert!(text.size.width > clip.size.width);
+            assert_eq!(
+                badges,
+                window
+                    .find_all("menu-ddc")
+                    .into_iter()
+                    .map(|b| b.bounds())
+                    .collect::<Vec<_>>()
+            );
             window.hover("显示器 3", cx);
             window.render_frame(cx);
             assert!(window.find_all("hover-scroll-text").is_empty());
