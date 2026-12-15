@@ -20,6 +20,9 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
+# agent
+AGENTS.md
+
 # Local design previews
 .impeccable/review/
 .impeccable/mocks/
