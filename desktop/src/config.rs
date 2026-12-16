@@ -227,6 +227,7 @@ pub struct ScreenSettings {
     pub mode: Mode,
     pub selected_preset: Option<u64>,
     pub hardware_dimming_enabled: bool,
+    pub idle_blackout_enabled: bool,
     pub show_active_window: bool,
     pub show_whitelisted_apps: bool,
     #[serde(skip_serializing)]
@@ -244,6 +245,7 @@ impl Default for ScreenSettings {
             mode: Mode::Daily,
             selected_preset: None,
             hardware_dimming_enabled: true,
+            idle_blackout_enabled: true,
             show_active_window: false,
             show_whitelisted_apps: false,
             app_whitelist: Vec::new(),
@@ -736,6 +738,24 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         save_to(&root.path().join(SETTINGS_FILE), settings).unwrap();
         load_from(root.path(), root.path(), true).unwrap()
+    }
+
+    #[test]
+    fn idle_blackout_defaults_on_and_is_saved_per_screen() {
+        let old: ScreenSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(old.idle_blackout_enabled);
+        let mut settings = AppSettings::default();
+        let first = settings.target_stable_id.clone();
+        settings.idle_blackout_enabled = false;
+        settings.select_screen("second");
+        let restored = json_round_trip(&settings);
+        assert!(!restored.find_screen(&first).unwrap().idle_blackout_enabled);
+        assert!(
+            restored
+                .find_screen("second")
+                .unwrap()
+                .idle_blackout_enabled
+        );
     }
 
     #[test]

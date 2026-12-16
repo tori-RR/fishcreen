@@ -302,6 +302,45 @@ fn ddc_lock_preserves_preferences_and_leaves_blackout_available(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn idle_switch_collapses_only_blackout_and_preserves_the_profile(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let handle = cx.open_window(size(px(572.), px(1900.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        Root::new(content, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("idle-blackout").checked(), Some(true));
+        assert_eq!(
+            window.find("idle-blackout").bounds().right(),
+            window.find("hardware-dimming").bounds().right()
+        );
+        window.click("idle-blackout", cx);
+        assert_eq!(window.find("idle-blackout").checked(), Some(false));
+        assert!(window.find_all("idle").is_empty());
+        assert!(window.find_all("preview-blackout").is_empty());
+        assert_eq!(window.find("hardware-dimming").checked(), Some(true));
+        window.click("idle-blackout", cx);
+        assert_eq!(window.find("idle").value(), Some("10"));
+        assert_eq!(window.find("apply").disabled(), Some(true));
+        window.click("idle-blackout", cx);
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), _) = rx.try_recv().unwrap() else {
+        panic!("expected screen edits")
+    };
+    let applied = edits.merge(sample().settings);
+    assert!(!applied.idle_blackout_enabled);
+    assert!(applied.hardware_dimming_enabled);
+    assert_eq!(
+        applied.get_effective_profile(),
+        sample().settings.get_effective_profile()
+    );
+}
+
+#[gpui_kit::test]
 fn hardware_switch_collapses_only_dimming_and_preserves_the_profile(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (sender, rx) = async_channel::unbounded();

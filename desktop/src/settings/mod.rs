@@ -201,6 +201,7 @@ struct ScreenEdits {
     profile: Option<Profile>,
     builtin_appearance: Option<BlackoutAppearance>,
     hardware_dimming: Option<bool>,
+    idle_blackout: Option<bool>,
     active: Option<bool>,
     show_whitelisted_apps: Option<bool>,
     app_whitelist: Option<Vec<String>>,
@@ -223,6 +224,9 @@ impl ScreenEdits {
         }
         if let Some(enabled) = self.hardware_dimming {
             base.hardware_dimming_enabled = enabled;
+        }
+        if let Some(enabled) = self.idle_blackout {
+            base.idle_blackout_enabled = enabled;
         }
         if let Some(active) = self.active {
             base.show_active_window = active;
@@ -933,7 +937,7 @@ impl Settings {
                 n.slider
                     .update(cx, |state, cx| state.set_value(ticks, window, cx));
             }
-            if !n.spec.enabled(&p, hardware) {
+            if !n.spec.enabled(&p, hardware, draft.idle_blackout_enabled) {
                 n.pending = false;
             }
             let text = n.spec.display(&p);
@@ -967,9 +971,9 @@ impl Settings {
     ) {
         // A second input may already contain a new value while its Change
         // event is still queued. Preserve it when syncing the first field.
-        let (mut p, hardware) = self.capture_number_edits(cx);
+        let (mut p, hardware, blackout) = self.capture_number_edits(cx);
         self.numbers[spec.field as usize].pending = false;
-        if !spec.enabled(&p, hardware) {
+        if !spec.enabled(&p, hardware, blackout) {
             return;
         }
         if spec.ticks(&p) != value {
@@ -1067,15 +1071,17 @@ impl Settings {
             self.run(Operation::Apply(self.edits.clone()), close, window, cx);
         }
     }
-    fn capture_number_edits(&mut self, cx: &App) -> (Profile, bool) {
+    fn capture_number_edits(&mut self, cx: &App) -> (Profile, bool, bool) {
         let draft = self.draft();
         let profile = Self::profile(&draft);
         let hardware = self.ddc_available() && draft.hardware_dimming_enabled;
         for n in &mut self.numbers {
-            n.pending = n.spec.enabled(&profile, hardware)
+            n.pending = n
+                .spec
+                .enabled(&profile, hardware, draft.idle_blackout_enabled)
                 && n.input.read(cx).value().as_ref() != n.spec.display(&profile);
         }
-        (profile, hardware)
+        (profile, hardware, draft.idle_blackout_enabled)
     }
     fn validate_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.capture_number_edits(cx);

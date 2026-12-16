@@ -129,11 +129,11 @@ pub(super) const FIELDS: [Spec; 12] = [
 ];
 
 impl Spec {
-    pub fn enabled(&self, p: &Profile, hardware_dimming: bool) -> bool {
+    pub fn enabled(&self, p: &Profile, hardware_dimming: bool, blackout: bool) -> bool {
         match self.field {
-            Idle | Uncover => true,
-            BlackoutLeaveDelay => p.blackout_on_leave,
-            SlatCount | SlatClose | SlatBrightness => p.blackout_style.has_slats(),
+            Idle | Uncover => blackout,
+            BlackoutLeaveDelay => blackout && p.blackout_on_leave,
+            SlatCount | SlatClose | SlatBrightness => blackout && p.blackout_style.has_slats(),
             _ if !hardware_dimming => false,
             Fade => p.brightness_fade_enabled,
             FadeFrames | Exponent => {

@@ -506,7 +506,7 @@ impl Settings {
         let number = |field: Field| {
             let n = &self.numbers[field as usize];
             let spec = n.spec;
-            let enabled = spec.enabled(&p, hardware);
+            let enabled = spec.enabled(&p, hardware, draft.idle_blackout_enabled);
             let disabled = self.busy || !enabled;
             row(
                 spec.label,
@@ -559,6 +559,28 @@ impl Settings {
                     false,
                 )
             };
+        let blackout_group = v_flex().gap_2().flex_shrink_0().child(
+            h_flex()
+                .justify_between()
+                .pr_4()
+                .child(section_title(IconName::Moon, "空闲熄屏", cx))
+                .child(
+                    Switch::new("idle-blackout")
+                        .accessibility_label("空闲熄屏")
+                        .checked(draft.idle_blackout_enabled)
+                        .disabled(self.busy)
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            if !*checked {
+                                this.blackout_preview = None;
+                                this.window_pick = None;
+                            }
+                            this.edits.screen.idle_blackout = (*checked
+                                != this.snapshot.settings.idle_blackout_enabled)
+                                .then_some(*checked);
+                            this.sync(window, cx);
+                        })),
+                ),
+        );
         v_flex()
             .gap_6()
             .pb_5()
@@ -647,7 +669,7 @@ impl Settings {
                         group.child(card(rows, cx)).child(note.px_1())
                     }),
             )
-            .child({
+            .child(blackout_group.when(draft.idle_blackout_enabled, |group| {
                 let mut rows = vec![
                     number(Field::Idle),
                     toggle(
@@ -781,8 +803,8 @@ impl Settings {
                             e.child(self.whitelist(&draft.app_whitelist, cx))
                         }),
                 ]);
-                section(IconName::Moon, "空闲熄屏", rows, cx)
-            })
+                group.child(card(rows, cx))
+            }))
             .child(section(
                 IconName::Settings2,
                 "常规",

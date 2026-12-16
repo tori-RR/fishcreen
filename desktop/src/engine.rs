@@ -1155,9 +1155,11 @@ fn cursor_actions(
     profile: &Profile,
 ) -> CursorActions {
     let away = !inside && outside_ms >= u64::from(profile.leave_delay_milliseconds);
-    let idle = idle_ms >= u64::from(profile.idle_blackout_milliseconds);
+    let idle =
+        settings.idle_blackout_enabled && idle_ms >= u64::from(profile.idle_blackout_milliseconds);
     // Outside the screen, a shorter idle timeout must not cut the leave delay short.
-    let blackout = settings.mode != Mode::Off
+    let blackout = settings.idle_blackout_enabled
+        && settings.mode != Mode::Off
         && if !inside && profile.blackout_on_leave {
             outside_ms >= u64::from(profile.blackout_leave_delay_milliseconds)
         } else {
@@ -2271,6 +2273,27 @@ mod tests {
         assert_eq!(recovery_slots(&dir.0).unwrap(), [0, 3]);
         clear_recovery_at(&[path(3)], &b).unwrap();
         assert_eq!(recovery_slots(&dir.0).unwrap(), [0]);
+    }
+
+    #[test]
+    fn disabling_blackout_ignores_idle_and_leave_but_keeps_hardware_dimming() {
+        for mode in [Mode::Daily, Mode::Movie, Mode::Custom] {
+            let mut settings = AppSettings::default();
+            settings.mode = mode;
+            settings.idle_blackout_enabled = false;
+            let profile = settings.get_effective_profile();
+            let idle = u64::from(profile.idle_blackout_milliseconds);
+            let at_rest = cursor_actions(&settings, true, 0, idle, &profile);
+            assert!(!at_rest.blackout);
+            assert_eq!(at_rest.brightness, Some(BrightnessIntent::Restored));
+            let away = cursor_actions(&settings, false, 300_000, idle, &profile);
+            assert!(!away.blackout);
+            assert_eq!(away.brightness, Some(BrightnessIntent::Dimmed));
+            settings.hardware_dimming_enabled = false;
+            let neither = cursor_actions(&settings, false, 300_000, idle, &profile);
+            assert!(!neither.blackout);
+            assert_eq!(neither.brightness, None);
+        }
     }
 
     #[test]
