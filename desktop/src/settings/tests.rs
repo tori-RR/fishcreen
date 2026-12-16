@@ -879,7 +879,9 @@ fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &m
         );
         let mode = window.find("mode").bounds();
         assert!(
-            delete.right() > mode.right() - px(64.) && delete.right() <= mode.right(),
+            (mode.right() - delete.center().x - px(19.)).abs() <= px(2.)
+                && delete.center().x == selected_delete.center().x
+                && delete.right() <= mode.right(),
             "delete={delete:?}, mode={mode:?}"
         );
         window.click(("delete-preset", 1usize), cx);

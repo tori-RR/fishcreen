@@ -1848,6 +1848,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tray-icon",
+ "unicode-width",
  "windows-sys 0.61.2",
 ]
 

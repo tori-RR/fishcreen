@@ -117,24 +117,44 @@ impl SelectDelegate for ModeList {
             )
             .child(HoverLabel(item.title.clone()));
         if let Some(id) = item.value.1 {
+            let button = Button::new(("delete-preset", id as usize))
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::X).text_color(cx.theme().danger))
+                .accessibility_label(format!("删除预设 {}", item.title))
+                .tooltip("删除预设")
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = delete.update(cx, |this, cx| {
+                        let mut presets = this.snapshot.settings.presets.clone();
+                        presets.retain(|p| p.id != id);
+                        if this.busy {
+                            return;
+                        }
+                        this.run(Operation::Presets(presets), false, window, cx);
+                    });
+                });
+            // Select still reserves a clipped trailing check slot. Use it for Delete
+            // while retaining the list viewport's vertical clip during scrolling.
             row = row.child(
-                Button::new(("delete-preset", id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::X).text_color(cx.theme().danger))
-                    .accessibility_label(format!("删除预设 {}", item.title))
-                    .tooltip("删除预设")
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let _ = delete.update(cx, |this, cx| {
-                            let mut presets = this.snapshot.settings.presets.clone();
-                            presets.retain(|p| p.id != id);
-                            if this.busy {
-                                return;
-                            }
-                            this.run(Operation::Presets(presets), false, window, cx);
-                        });
-                    }),
+                canvas(
+                    move |bounds, window, cx| {
+                        let mut action = button.into_any_element();
+                        action.layout_as_root(AvailableSpace::min_size(), window, cx);
+                        let shift = window.rem_size() * 1.25;
+                        let mut mask = window.content_mask();
+                        mask.bounds.size.width += shift;
+                        window.defer_draw(
+                            action,
+                            bounds.origin + point(shift, px(0.)),
+                            gpui_kit::base::POPUP_PRIORITY + 1,
+                            Some(mask),
+                        );
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_5()
+                .flex_shrink_0(),
             );
         }
         Some(row.into_any_element())

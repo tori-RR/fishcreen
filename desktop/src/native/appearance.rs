@@ -87,16 +87,11 @@ fn menu_functions() -> Option<(SetPreferredAppMode, FlushMenuThemes)> {
     }
 }
 
-pub fn set_menu_theme(dark: bool) {
-    static FUNCTIONS: OnceLock<Option<(SetPreferredAppMode, FlushMenuThemes)>> = OnceLock::new();
-    let Some((set, flush)) = FUNCTIONS.get_or_init(menu_functions) else {
-        return;
-    };
+pub(crate) fn high_contrast() -> bool {
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
     };
-    // Only affect menus in this process. Leave accessible colors under Windows control.
     unsafe {
         let ok = SystemParametersInfoW(
             SPI_GETHIGHCONTRAST,
@@ -104,7 +99,18 @@ pub fn set_menu_theme(dark: bool) {
             (&mut contrast as *mut HIGHCONTRASTW).cast(),
             0,
         );
-        let mode = if ok == 0 || contrast.dwFlags & HCF_HIGHCONTRASTON != 0 {
+        ok == 0 || contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+    }
+}
+
+pub fn set_menu_theme(dark: bool) {
+    static FUNCTIONS: OnceLock<Option<(SetPreferredAppMode, FlushMenuThemes)>> = OnceLock::new();
+    let Some((set, flush)) = FUNCTIONS.get_or_init(menu_functions) else {
+        return;
+    };
+    // Only affect menus in this process. Leave accessible colors under Windows control.
+    unsafe {
+        let mode = if high_contrast() {
             0 // Default
         } else if dark {
             2

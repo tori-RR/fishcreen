@@ -1,3 +1,5 @@
+mod screen_rows;
+
 use crate::{
     config::{self, Mode, ThemeMode},
     engine::{Engine, Snapshot},
@@ -86,7 +88,6 @@ fn menu_event(id: &str) -> Event {
         "settings" => Event::Open,
         "exit" => Event::Exit,
         "startup" => Event::Run(Operation::ToggleStartup, None),
-        "restore" => Event::Run(Operation::Restore, None),
         _ => {
             let Some((key, id)) = id.split_once(':') else {
                 return Event::Refresh;
@@ -154,6 +155,43 @@ struct ScreenMenus {
     checks: Vec<(String, Mode, Option<u64>, CheckMenuItem)>,
 }
 
+fn short_model(name: &str) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut remaining = 6;
+    let mut model = String::new();
+    for ch in name.trim().chars().filter(|c| !c.is_control()) {
+        let width = ch.width().unwrap_or(0);
+        if width > remaining {
+            model.push_str("...");
+            break;
+        }
+        remaining -= width;
+        model.push(ch);
+    }
+    model
+}
+
+fn screen_labels(snapshot: &Snapshot) -> Vec<(String, String)> {
+    let mut monitors: Vec<_> = snapshot.monitors.iter().collect();
+    monitors.sort_by_key(|m| !m.primary);
+    let mut secondary = 0;
+    monitors
+        .into_iter()
+        .map(|m| {
+            let role = if m.primary {
+                "主屏".to_owned()
+            } else {
+                secondary += 1;
+                format!("副屏{secondary}")
+            };
+            (
+                m.stable_id.clone(),
+                format!("{role}\t{}", short_model(&m.name)),
+            )
+        })
+        .collect()
+}
+
 impl ScreenMenus {
     fn sync(
         &mut self,
@@ -161,31 +199,7 @@ impl ScreenMenus {
         snapshot: &Snapshot,
         dark: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let displays: Vec<_> = snapshot
-            .monitors
-            .iter()
-            .map(|m| {
-                let name = if snapshot
-                    .monitors
-                    .iter()
-                    .filter(|o| o.name == m.name)
-                    .count()
-                    > 1
-                {
-                    format!("{} · {}", m.name, m.gdi_name.trim_start_matches(r"\\.\"))
-                } else {
-                    m.name.clone()
-                };
-                (
-                    m.stable_id.clone(),
-                    if m.primary {
-                        format!("{name}（主屏）")
-                    } else {
-                        name
-                    },
-                )
-            })
-            .collect();
+        let displays = screen_labels(snapshot);
         let presets: Vec<_> = snapshot
             .settings
             .presets
@@ -275,12 +289,8 @@ pub fn start(
     screens.sync(&menu, &engine.snapshot(), dark)?;
     menu.append(&PredefinedMenuItem::separator())?;
     let startup = CheckMenuItem::with_id("startup", "开机自动启动", true, false, None);
-    let status = MenuItem::new("正在启动…", false, None);
     menu.append_items(&[
         &startup,
-        &status,
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("restore", "立即恢复全部屏幕", true, None),
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("exit", "退出", true, None),
     ])?;
@@ -293,6 +303,7 @@ pub fn start(
         .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)
         .build()?;
+    screen_rows::install(&icon, &menu);
     let clicks = tx.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {
@@ -382,7 +393,6 @@ pub fn start(
             if let Err(e) = screens.sync(&menu, &snapshot, next) {
                 config::log_error(&format!("更新屏幕菜单失败：{e}"));
             }
-            status.set_text(&snapshot.status);
             startup.set_checked(native::startup_enabled().unwrap_or(false));
         }
     })
@@ -393,6 +403,25 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_roles_follow_primary_and_keep_the_screen_id() {
+        let mut snapshot = crate::settings::sample();
+        snapshot.monitors[1].name = "Generic PnP Monitor".into();
+        snapshot.monitors[2].name = "小米A1".into();
+        snapshot.monitors[3].name = "小米显示器".into();
+        assert_eq!(short_model("C1234屏"), "C1234...");
+        assert_eq!(short_model("123456"), "123456");
+        assert_eq!(
+            screen_labels(&snapshot),
+            [
+                ("sample-1".into(), "主屏\tGeneri...".into()),
+                ("sample".into(), "副屏1\tDell S...".into()),
+                ("sample-2".into(), "副屏2\t小米A1".into()),
+                ("sample-3".into(), "副屏3\t小米显...".into()),
+            ]
+        );
+    }
 
     #[test]
     fn native_screen_dots_follow_applied_modes_and_theme() {
@@ -430,13 +459,13 @@ mod tests {
         let mut snapshot = crate::settings::sample();
         let mut menus = ScreenMenus::default();
         menus.sync(&root, &snapshot, true).unwrap();
-        assert_eq!((dot(0), dot(1)), (0xff92c8a6, 0xff808080));
+        assert_eq!((dot(0), dot(1)), (0xff808080, 0xff92c8a6));
         set_screen_mode(&mut snapshot.settings, "sample-1", Mode::Daily, None).unwrap();
         snapshot.settings.enabled = false;
         menus.sync(&root, &snapshot, true).unwrap();
-        assert_eq!((dot(0), dot(1)), (0xff808080, 0xff92c8a6));
+        assert_eq!((dot(0), dot(1)), (0xff92c8a6, 0xff808080));
         menus.sync(&root, &snapshot, false).unwrap();
-        assert_eq!((dot(0), dot(1)), (0xff808080, 0xff347851));
+        assert_eq!((dot(0), dot(1)), (0xff347851, 0xff808080));
         snapshot.monitors.swap(0, 1);
         menus.sync(&root, &snapshot, false).unwrap();
         assert_eq!((dot(0), dot(1)), (0xff347851, 0xff808080));
