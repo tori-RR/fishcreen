@@ -43,15 +43,15 @@ impl ScreenChoice {
             .min_w_0()
             .gap_0p5()
             .child(self.clone())
-            .child(self.info.line(cx).pl(rems(0.875)))
+            .child(self.info.line("menu-ddc", cx).pl(rems(0.875)))
     }
 }
 
 impl ScreenInfo {
-    fn line(&self, cx: &App) -> Div {
+    fn line(&self, badge_id: &'static str, cx: &App) -> Div {
         let ddc = self.ddc == Some(true);
         let badge = h_flex()
-            .id("menu-ddc")
+            .id(badge_id)
             .flex_shrink_0()
             .gap_1()
             .text_xs()
@@ -64,7 +64,7 @@ impl ScreenInfo {
             .test_support();
         h_flex()
             .gap_1()
-            .child(hint(self.detail.clone(), cx).flex_shrink_0())
+            .child(hint(self.detail.clone(), cx).min_w_0())
             .child(badge)
     }
 }
@@ -178,12 +178,24 @@ impl Settings {
     }
 
     fn screens(&self, draft: &AppSettings, width: Rems, cx: &Context<Self>) -> Div {
+        let info = ScreenInfo::new(self.selected_monitor());
         let mut rows = vec![row(
             "选择屏幕",
             None,
             h_flex()
                 .flex_shrink_0()
                 .gap_2()
+                .child(
+                    Switch::new("screen-enabled")
+                        .accessibility_label("启用当前屏幕")
+                        .checked(draft.enabled)
+                        .disabled(self.busy)
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            this.edits.screen.enabled =
+                                (*checked != this.snapshot.settings.enabled).then_some(*checked);
+                            this.changed(cx);
+                        })),
+                )
                 .child(
                     div().w(width).child(
                         Select::new(&self.monitor)
@@ -270,15 +282,13 @@ impl Settings {
                 .justify_between()
                 .gap_2()
                 .child(
-                    Switch::new("screen-enabled")
-                        .accessibility_label("启用当前屏幕")
-                        .checked(draft.enabled)
-                        .disabled(self.busy)
-                        .on_change(cx.listener(|this, checked, _, cx| {
-                            this.edits.screen.enabled =
-                                (*checked != this.snapshot.settings.enabled).then_some(*checked);
-                            this.changed(cx);
-                        })),
+                    info.line("selected-ddc", cx)
+                        .flex_1()
+                        .min_w_0()
+                        .flex_wrap()
+                        .id("screen-info")
+                        .aria_label(info.detail.clone())
+                        .test_support(),
                 )
                 .child(
                     h_flex()

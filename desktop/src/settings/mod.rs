@@ -754,11 +754,15 @@ impl Settings {
     fn draft(&self) -> AppSettings {
         self.edits.merge(self.snapshot.settings.clone())
     }
+    fn selected_monitor(&self) -> Option<&Monitor> {
+        self.snapshot
+            .monitors
+            .iter()
+            .find(|monitor| monitor.stable_id.eq_ignore_ascii_case(&self.edits.selected))
+    }
     fn ddc_available(&self) -> bool {
-        self.snapshot.monitors.iter().any(|monitor| {
-            monitor.stable_id.eq_ignore_ascii_case(&self.edits.selected)
-                && monitor.ddc_brightness == Some(true)
-        })
+        self.selected_monitor()
+            .is_some_and(|m| m.ddc_brightness == Some(true))
     }
     fn profile(settings: &AppSettings) -> Profile {
         match settings.mode {

@@ -133,8 +133,12 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
         assert!(window.find_all("add-screen").is_empty());
         let toggle = window.find("screen-enabled").bounds();
         let mode = window.find("mode").bounds();
-        assert!(toggle.right() < mode.left());
-        assert_eq!(toggle.center().y, mode.center().y);
+        assert_eq!(screen.left() - toggle.right(), px(8.));
+        assert_eq!(toggle.center().y, screen.center().y);
+        let info = window.find("screen-info");
+        assert_eq!(info.label(), Some("1440 × 2560 · 副屏"));
+        assert!((info.bounds().center().y - mode.center().y).abs() <= px(0.5));
+        assert!(window.find("selected-ddc").bounds().right() < mode.left());
         assert_eq!((mode.left(), mode.right()), (screen.left(), screen.right()));
         window.click("mode", cx);
         let check = window.find("mode-check").bounds();
@@ -156,6 +160,10 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(view.read(cx).draft().target_stable_id, "sample-1");
+        assert_eq!(
+            window.find("screen-info").label(),
+            Some("1920 × 1080 · 主屏")
+        );
         assert_eq!(window.find("screen-enabled").checked(), Some(false));
         assert_eq!(window.find("active").checked(), Some(false));
         assert_eq!(window.find("idle").value(), Some("10"));
@@ -170,6 +178,10 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(window.find("idle").value(), Some("17"));
+        assert_eq!(
+            window.find("screen-info").label(),
+            Some("1440 × 2560 · 副屏")
+        );
         assert_eq!(window.find("active").checked(), Some(true));
         assert_eq!(window.find("hardware-dimming").checked(), Some(true));
         window.click("apply", cx);
@@ -1062,6 +1074,8 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
         let mode = window.find("mode").bounds();
         let screen = window.find("monitor").bounds();
         assert!(window.find_all("menu-ddc").is_empty());
+        assert!(window.find("screen-enabled").bounds().right() < screen.left());
+        assert!(window.find("selected-ddc").bounds().right() < mode.left());
         let style = window.find("blackout-style").bounds();
         assert_eq!(screen.size.width, style.size.width);
         assert_eq!(
