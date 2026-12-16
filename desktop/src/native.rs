@@ -77,6 +77,7 @@ pub mod appearance;
 pub mod apps;
 pub mod picker;
 mod slat_paint;
+mod surfaces;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -630,49 +631,48 @@ impl WindowPolicy {
         self.active || !self.paths.is_empty()
     }
 
-    fn layers(&self, overlay: HWND, bounds: &Rect) -> Vec<WindowLayer> {
+    fn plan(&self, overlay: HWND, bounds: &Rect) -> surfaces::Plan {
+        let mut plan = surfaces::Plan::default();
         let foreground = if self.active {
             unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) }
         } else {
             null_mut()
         };
-        if self.paths.is_empty() {
-            if foreground.is_null() {
-                return Vec::new();
-            }
-            return visible_frame(foreground, overlay, bounds)
-                .filter(|_| {
-                    application_window(foreground) && unsafe { GetForegroundWindow() } == foreground
-                })
-                .map(|rect| WindowLayer { rect, reveal: true })
-                .into_iter()
-                .collect();
+        if self.paths.is_empty() && foreground.is_null() {
+            return plan;
         }
 
         let mut matches = HashMap::new();
-        let mut buffer = vec![0; 32768];
-        let mut layers = Vec::new();
+        let mut buffer = Vec::new();
+        let mut listed = |window| {
+            if self.paths.is_empty() {
+                return false;
+            }
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(window, &mut pid) };
+            pid != 0
+                && *matches.entry(pid).or_insert_with(|| {
+                    buffer.resize(32768, 0);
+                    apps::image_path(pid, &mut buffer)
+                        .is_some_and(|path| self.paths.contains(&path.to_lowercase()))
+                })
+        };
         for window in windows_above(null_mut()) {
             let Some(rect) = visible_frame(window, overlay, bounds) else {
                 continue;
             };
-            let reveal = application_window(window)
-                && (window == foreground || {
-                    let mut pid = 0;
-                    unsafe { GetWindowThreadProcessId(window, &mut pid) };
-                    pid != 0
-                        && *matches.entry(pid).or_insert_with(|| {
-                            apps::image_path(pid, &mut buffer)
-                                .is_some_and(|path| self.paths.contains(&path.to_lowercase()))
-                        })
-                });
-            layers.push(WindowLayer { rect, reveal });
+            let active = window == foreground && unsafe { GetForegroundWindow() } == foreground;
+            let reveal = application_window(window) && (active || listed(window));
+            plan.visit(window, bounds, rect, reveal);
+            if self.paths.is_empty() && window == foreground {
+                break;
+            }
         }
         // Windows below the last opening can't affect the result.
-        while layers.last().is_some_and(|layer| !layer.reveal) {
-            layers.pop();
+        while plan.layers.last().is_some_and(|layer| !layer.reveal) {
+            plan.layers.pop();
         }
-        layers
+        plan
     }
 }
 
@@ -823,6 +823,7 @@ struct OverlayCoverage {
     blinds: Option<BlindFrame>,
     policy: WindowPolicy,
     layers: Vec<WindowLayer>,
+    surfaces: surfaces::Surfaces,
     region_current: bool,
     tracking: bool,
     last_refresh_error: Option<String>,
@@ -858,6 +859,7 @@ impl OverlayCoverage {
         self.blinds = None;
         slat_paint::clear();
         self.policy = WindowPolicy::default();
+        self.surfaces = surfaces::Surfaces::default();
         self.layers.clear();
         self.region_current = false;
         self.last_refresh_error = None;
@@ -879,9 +881,10 @@ impl OverlayCoverage {
             return Ok(());
         };
         if scan {
-            let layers = self.policy.layers(window, bounds);
-            self.region_current &= self.layers == layers;
-            self.layers = layers;
+            let plan = self.policy.plan(window, bounds);
+            self.surfaces.sync(window, plan.tiles);
+            self.region_current &= self.layers == plan.layers;
+            self.layers = plan.layers;
         }
         if self.region_current {
             return Ok(());
@@ -1615,6 +1618,10 @@ mod tests {
 
     impl HiddenWindow {
         fn new() -> Self {
+            Self::with_style(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        }
+
+        fn with_style(ex_style: u32) -> Self {
             let class_name = wide("FishcreenOverlayRegionUnitTest");
             let module = unsafe { GetModuleHandleW(null()) };
             let class = WNDCLASSW {
@@ -1626,7 +1633,7 @@ mod tests {
             unsafe { RegisterClassW(&class) };
             let window = unsafe {
                 CreateWindowExW(
-                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    ex_style,
                     class_name.as_ptr(),
                     wide("fishcreen hidden region test").as_ptr(),
                     WS_POPUP,
@@ -1852,6 +1859,49 @@ mod tests {
     }
 
     #[test]
+    fn transparent_hud_does_not_punch_a_hole_or_block_a_listed_widget() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP;
+        let hud = HiddenWindow::with_style(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        let widget = HiddenWindow::with_style(WS_EX_NOREDIRECTIONBITMAP);
+        let overlay = HiddenWindow::new();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 480,
+        };
+        let area = Rect {
+            left: 100,
+            top: 100,
+            right: 388,
+            bottom: 248,
+        };
+        for (show_hud, show_widget, count) in [
+            (true, true, 2),
+            (false, true, 1),
+            (true, false, 1),
+            (false, false, 0),
+        ] {
+            let mut plan = surfaces::Plan::default();
+            plan.visit(hud.0, &bounds, bounds.clone(), show_hud);
+            plan.visit(widget.0, &bounds, area.clone(), show_widget);
+            assert_eq!(plan.tiles.len(), count);
+            let region = overlay_region(&bounds, None, &plan.layers).unwrap();
+            for (x, y) in [(10, 400), (200, 150)] {
+                assert_ne!(unsafe { PtInRegion(region.0, x, y) }, 0);
+            }
+        }
+        let mut coverage = OverlayCoverage::default();
+        let mut plan = surfaces::Plan::default();
+        plan.visit(widget.0, &bounds, area, true);
+        assert_eq!(plan.tiles.len(), 1);
+        coverage.surfaces.sync(overlay.0, plan.tiles);
+        assert_eq!(coverage.surfaces.len(), 1);
+        coverage.hide(overlay.0);
+        assert_eq!(coverage.surfaces.len(), 0);
+    }
+
+    #[test]
     fn whitelist_tracks_multiple_nonactivated_windows_offscreen() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN};
         let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } - 1500;
@@ -1890,7 +1940,7 @@ mod tests {
             );
         }
         let uncovered = || {
-            let layers = policy.layers(null_mut(), &bounds);
+            let layers = policy.plan(null_mut(), &bounds).layers;
             let cover = overlay_region(&bounds, None, &layers).unwrap();
             [300, 650, 1000].map(|x| unsafe { PtInRegion(cover.0, x, 100) == 0 })
         };
