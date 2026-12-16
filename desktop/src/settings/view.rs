@@ -18,11 +18,7 @@ fn status_dot(active: bool, cx: &App) -> Div {
         .size_1p5()
         .flex_shrink_0()
         .rounded_full()
-        .bg(if active {
-            cx.theme().success
-        } else {
-            rgb(0x808080).into()
-        })
+        .bg(rgb(theme::screen_dot_color(active, cx.theme().is_dark())))
 }
 
 impl RenderOnce for ScreenChoice {
@@ -334,7 +330,7 @@ impl Settings {
             .monitors
             .iter()
             .any(|m| m.stable_id.eq_ignore_ascii_case(id));
-        let active = connected && screen_active(settings, id);
+        let active = connected && settings.active_screen(id).is_some();
         let status = if !connected {
             "此屏幕未连接"
         } else if !active {

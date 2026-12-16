@@ -350,12 +350,6 @@ impl ScreenInfo {
     }
 }
 
-fn screen_active(settings: &AppSettings, id: &str) -> bool {
-    settings
-        .find_screen(id)
-        .is_some_and(|s| s.enabled && s.mode != Mode::Off)
-}
-
 impl SelectItem for ScreenChoice {
     type Value = String;
 
@@ -398,7 +392,7 @@ fn targets(monitors: &[Monitor], settings: &AppSettings) -> Vec<ScreenChoice> {
             ScreenChoice {
                 id: m.stable_id.clone(),
                 label: label.into(),
-                active: screen_active(settings, &m.stable_id),
+                active: settings.active_screen(&m.stable_id).is_some(),
                 info: ScreenInfo::new(Some(m)),
             }
         })

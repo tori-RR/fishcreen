@@ -8,7 +8,10 @@ use async_channel::Sender;
 use gpui_kit::{App, AppContext as _};
 use std::sync::Arc;
 use tray_icon::{
-    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{
+        BadIcon, CheckMenuItem, Icon as MenuIcon, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
+        Submenu,
+    },
     Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
 };
 
@@ -128,16 +131,36 @@ fn set_screen_mode(
     Ok(())
 }
 
+fn screen_dot(color: u32) -> Result<MenuIcon, BadIcon> {
+    // muda draws Windows menu icons into a 16 × 16 bitmap. Keep the gutter
+    // transparent and premultiply the antialiased edge for DrawIconEx.
+    let [_, r, g, b] = color.to_be_bytes();
+    let mut pixels = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16 {
+        for x in 0..16 {
+            let distance = (x as f32 - 7.5).hypot(y as f32 - 7.5);
+            let coverage = (4.0 - distance).clamp(0., 1.);
+            pixels.extend([r, g, b, 255].map(|c| (c as f32 * coverage).round() as u8));
+        }
+    }
+    MenuIcon::from_rgba(pixels, 16, 16)
+}
+
 #[derive(Default)]
 struct ScreenMenus {
     displays: Vec<(String, String)>,
     presets: Vec<(u64, String)>,
-    menus: Vec<Submenu>,
+    menus: Vec<(Submenu, Option<u32>)>,
     checks: Vec<(String, Mode, Option<u64>, CheckMenuItem)>,
 }
 
 impl ScreenMenus {
-    fn sync(&mut self, menu: &Menu, snapshot: &Snapshot) -> Result<(), Box<dyn std::error::Error>> {
+    fn sync(
+        &mut self,
+        menu: &Menu,
+        snapshot: &Snapshot,
+        dark: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let displays: Vec<_> = snapshot
             .monitors
             .iter()
@@ -170,7 +193,7 @@ impl ScreenMenus {
             .map(|p| (p.id, p.name.clone()))
             .collect();
         if self.displays != displays || self.presets != presets {
-            for sub in self.menus.drain(..) {
+            for (sub, _) in self.menus.drain(..) {
                 menu.remove(&sub)?;
             }
             self.checks.clear();
@@ -202,13 +225,26 @@ impl ScreenMenus {
                     add(key, label, mode, None)?;
                 }
                 menu.insert(&sub, 2 + i)?;
-                self.menus.push(sub);
+                self.menus.push((sub, None));
             }
             self.displays = displays;
             self.presets = presets;
         }
+        for ((id, _), (sub, previous)) in self.displays.iter().zip(&mut self.menus) {
+            let active = snapshot.settings.active_screen(id).is_some();
+            let color = settings::theme::screen_dot_color(active, dark);
+            if *previous != Some(color) {
+                match screen_dot(color) {
+                    Ok(icon) => {
+                        sub.set_icon(Some(icon));
+                        *previous = Some(color);
+                    }
+                    Err(e) => config::log_error(&format!("创建屏幕状态图标失败：{e}")),
+                }
+            }
+        }
         for (id, mode, preset, item) in &self.checks {
-            let screen = snapshot.settings.find_screen(id).filter(|s| s.enabled);
+            let screen = snapshot.settings.active_screen(id);
             item.set_checked(match screen {
                 None => *mode == Mode::Off,
                 Some(s) if preset.is_some() => s.selected_preset == *preset,
@@ -236,7 +272,7 @@ pub fn start(
     menu.append(&MenuItem::with_id("settings", "设置…", true, None))?;
     menu.append(&PredefinedMenuItem::separator())?;
     let mut screens = ScreenMenus::default();
-    screens.sync(&menu, &engine.snapshot())?;
+    screens.sync(&menu, &engine.snapshot(), dark)?;
     menu.append(&PredefinedMenuItem::separator())?;
     let startup = CheckMenuItem::with_id("startup", "开机自动启动", true, false, None);
     let status = MenuItem::new("正在启动…", false, None);
@@ -343,7 +379,7 @@ pub fn start(
                     Err(e) => config::log_error(&format!("更新托盘图标失败：{e}")),
                 }
             }
-            if let Err(e) = screens.sync(&menu, &snapshot) {
+            if let Err(e) = screens.sync(&menu, &snapshot, next) {
                 config::log_error(&format!("更新屏幕菜单失败：{e}"));
             }
             status.set_text(&snapshot.status);
@@ -357,6 +393,55 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_screen_dots_follow_applied_modes_and_theme() {
+        use tray_icon::menu::ContextMenu;
+        use windows_sys::Win32::{
+            Graphics::Gdi::GetBitmapBits,
+            UI::WindowsAndMessaging::{GetMenuItemInfoW, MENUITEMINFOW, MIIM_BITMAP},
+        };
+        let root = Menu::new();
+        root.append(&MenuItem::new("Settings", true, None)).unwrap();
+        root.append(&PredefinedMenuItem::separator()).unwrap();
+        let dot = |index: u32| {
+            let mut info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP,
+                ..Default::default()
+            };
+            let mut pixels = [0u32; 16 * 16];
+            // Both handles belong to this test menu and stay alive during readback.
+            unsafe {
+                assert_ne!(
+                    GetMenuItemInfoW(root.hpopupmenu() as _, index + 2, 1, &mut info),
+                    0
+                );
+                assert!(!info.hbmpItem.is_null());
+                let bytes = size_of_val(&pixels) as i32;
+                assert_eq!(
+                    GetBitmapBits(info.hbmpItem, bytes, pixels.as_mut_ptr().cast()),
+                    bytes
+                );
+            }
+            assert_eq!(pixels[0], 0);
+            pixels[8 * 16 + 8]
+        };
+        let mut snapshot = crate::settings::sample();
+        let mut menus = ScreenMenus::default();
+        menus.sync(&root, &snapshot, true).unwrap();
+        assert_eq!((dot(0), dot(1)), (0xff92c8a6, 0xff808080));
+        set_screen_mode(&mut snapshot.settings, "sample-1", Mode::Daily, None).unwrap();
+        snapshot.settings.enabled = false;
+        menus.sync(&root, &snapshot, true).unwrap();
+        assert_eq!((dot(0), dot(1)), (0xff808080, 0xff92c8a6));
+        menus.sync(&root, &snapshot, false).unwrap();
+        assert_eq!((dot(0), dot(1)), (0xff808080, 0xff347851));
+        snapshot.monitors.swap(0, 1);
+        menus.sync(&root, &snapshot, false).unwrap();
+        assert_eq!((dot(0), dot(1)), (0xff347851, 0xff808080));
+    }
+
     #[test]
     fn tray_submenus_share_presets_and_only_toggle_the_chosen_screen() {
         let mut snapshot = crate::settings::sample();
@@ -373,7 +458,7 @@ mod tests {
         root.append(&MenuItem::new("Settings", true, None)).unwrap();
         root.append(&PredefinedMenuItem::separator()).unwrap();
         let mut menus = ScreenMenus::default();
-        menus.sync(&root, &snapshot).unwrap();
+        menus.sync(&root, &snapshot, true).unwrap();
         assert_eq!(menus.menus.len(), 4);
         assert_eq!(
             menus
@@ -391,7 +476,7 @@ mod tests {
                 panic!()
             };
             set_screen_mode(&mut snapshot.settings, &id, mode, preset).unwrap();
-            menus.sync(&root, &snapshot).unwrap();
+            menus.sync(&root, &snapshot, true).unwrap();
             let screen = snapshot.settings.for_screen(&id);
             assert_eq!(screen.enabled, key == "7");
             assert_eq!(screen.get_effective_profile().slat_count, 33);
@@ -407,7 +492,7 @@ mod tests {
         }
         snapshot.settings.replace_presets(vec![]);
         snapshot.monitors.pop();
-        menus.sync(&root, &snapshot).unwrap();
+        menus.sync(&root, &snapshot, true).unwrap();
         assert_eq!(menus.menus.len(), 3);
         assert_eq!(root.items().len(), 5);
         assert_eq!(menus.checks.len(), 12);

@@ -236,6 +236,11 @@ impl AppSettings {
             .find(|s| s.target_stable_id.eq_ignore_ascii_case(id))
     }
 
+    pub fn active_screen(&self, id: &str) -> Option<&ScreenSettings> {
+        self.find_screen(id)
+            .filter(|s| s.enabled && s.mode != Mode::Off)
+    }
+
     pub fn select_screen(&mut self, id: &str) {
         if self.target_stable_id.eq_ignore_ascii_case(id) {
             return;

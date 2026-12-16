@@ -14,6 +14,14 @@ pub(crate) fn resolve(mode: ThemeMode, system: WindowAppearance) -> Appearance {
     }
 }
 
+pub(crate) fn screen_dot_color(active: bool, dark: bool) -> u32 {
+    match (active, dark) {
+        (false, _) => 0x808080,
+        (true, true) => 0x92c8a6,
+        (true, false) => 0x347851,
+    }
+}
+
 pub(super) fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     let appearance = resolve(mode, window.appearance());
     let dark = appearance.is_dark();
@@ -42,7 +50,7 @@ pub(super) fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
         c.slider_thumb = c.primary;
         c.switch = color(0x626262, 0x999999);
         c.switch_thumb = c.background;
-        c.success = color(0x92c8a6, 0x347851);
+        c.success = rgb(screen_dot_color(true, dark)).into();
         c.danger = color(0xffb3b7, 0xa72e35);
     });
     if let Ok(handle) = HasWindowHandle::window_handle(window) {
