@@ -163,7 +163,24 @@ impl Settings {
                             .font_weight(FontWeight::BOLD)
                             .child("fishcreen"),
                     )
-                    .child(hint(env!("CARGO_PKG_VERSION"), cx)),
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .h(rems(1.125))
+                            .gap_1()
+                            .child(hint(env!("CARGO_PKG_VERSION"), cx))
+                            .child(
+                                Button::new("github")
+                                    .icon(IconName::Github)
+                                    .small()
+                                    .ghost()
+                                    .accessibility_label("打开 fishcreen 的 GitHub 项目主页")
+                                    .tooltip("在 GitHub 查看 fishcreen")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url("https://github.com/tori-RR/fishcreen")
+                                    }),
+                            ),
+                    ),
             )
             .child(
                 Button::new("restore")

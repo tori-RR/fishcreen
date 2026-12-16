@@ -1102,7 +1102,9 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
     });
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        for id in ["monitor", "mode", "restore", "cancel", "apply", "save"] {
+        for id in [
+            "monitor", "mode", "github", "restore", "cancel", "apply", "save",
+        ] {
             let node = window.find(id);
             assert!(node.visible(), "{id}");
             assert!(
@@ -1123,6 +1125,12 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
         );
         assert_eq!((mode.left(), mode.right()), (screen.left(), screen.right()));
         assert!(window.find("add-preset").bounds().right() <= px(420.));
+        assert!(window.find("github").bounds().right() < window.find("restore").bounds().left());
+        window.click("github", cx);
     })
     .unwrap();
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/tori-RR/fishcreen")
+    );
 }
