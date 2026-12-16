@@ -769,6 +769,10 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(view.read(cx).draft().mode, Mode::Movie);
         assert_eq!(view.read(cx).draft().get_effective_profile().slat_count, 47);
+        assert_eq!(window.find("idle").value(), Some("1"));
+        assert_eq!(window.find("blackout-on-leave").checked(), Some(true));
+        assert_eq!(window.find("blackout-leave-delay").value(), Some("1.0"));
+        assert_eq!(window.find("uncover").value(), Some("0.5"));
         window.click("apply", cx);
     })
     .unwrap();
@@ -857,6 +861,16 @@ fn saving_daily_as_a_named_preset_snapshots_the_style(cx: &mut TestAppContext) {
     };
     choose(cx, Mode::Movie, None);
     cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("leave").value(), Some("0.5"));
+        assert_eq!(window.find("restore-time").value(), Some("0.5"));
+        assert_eq!(window.find("fade-enabled").checked(), Some(true));
+        window.click("advanced", cx);
+        assert_eq!(window.find("fade").value(), Some("0.1"));
+        assert_eq!(window.find("fade-frames").value(), Some("30"));
+        assert_eq!(window.find("exponent").value(), Some("3.0"));
+        assert_eq!(window.find("restore-frames").value(), Some("10"));
+        window.click("advanced", cx);
         assert_eq!(
             view.read(cx).draft().get_effective_profile().blackout_style,
             super::BlackoutStyle::Blinds

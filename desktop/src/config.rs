@@ -111,21 +111,34 @@ impl Default for BlackoutAppearance {
 }
 
 impl Profile {
+    fn builtin_defaults() -> Self {
+        Self {
+            brightness_fade_duration_milliseconds: 100,
+            brightness_fade_frames: 30,
+            brightness_fade_exponent: 3.0,
+            brightness_recovery_frames: 10,
+            ..Self::default()
+        }
+    }
+
     pub fn daily() -> Self {
         Self {
             leave_delay_milliseconds: 5000,
             idle_blackout_milliseconds: 10_000,
             blackout_recovery_milliseconds: 1000,
             brightness_recovery_milliseconds: 100,
-            brightness_recovery_frames: 10,
-            brightness_fade_duration_milliseconds: 100,
-            brightness_fade_exponent: 3.0,
-            ..Self::default()
+            ..Self::builtin_defaults()
         }
     }
 
     pub fn movie() -> Self {
-        Self::default()
+        Self {
+            leave_delay_milliseconds: 500,
+            idle_blackout_milliseconds: 1000,
+            blackout_on_leave: true,
+            blackout_leave_delay_milliseconds: 1000,
+            ..Self::builtin_defaults()
+        }
     }
 
     pub fn appearance(&self) -> BlackoutAppearance {
@@ -1013,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn daily_uses_short_transitions_without_changing_movie_timing() {
+    fn daily_uses_short_transitions() {
         let p = AppSettings::default().get_effective_profile();
         assert_eq!(p.leave_delay_milliseconds, 5000);
         assert_eq!(p.idle_blackout_milliseconds, 10_000);
@@ -1025,7 +1038,6 @@ mod tests {
         assert_eq!(p.brightness_fade_exponent, 3.);
         assert_eq!(p.brightness_recovery_milliseconds, 100);
         assert_eq!(p.brightness_recovery_frames, 10);
-        assert_eq!(Profile::movie().leave_delay_milliseconds, 1500);
     }
 
     #[test]

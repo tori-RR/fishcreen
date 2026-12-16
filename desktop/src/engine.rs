@@ -867,14 +867,13 @@ impl Controller {
         // Decide once per sample. Movement on another screen must not
         // reverse and restart an in-progress leave animation.
         if actions.blackout {
-            let started = if self.settings.mode == Mode::Movie {
-                now
-            } else if let Some(left) = self.outside_since.filter(|_| profile.blackout_on_leave) {
-                left + Duration::from_millis(profile.blackout_leave_delay_milliseconds.into())
-            } else {
-                self.last_movement
-                    + Duration::from_millis(profile.idle_blackout_milliseconds.into())
-            };
+            let started =
+                if let Some(left) = self.outside_since.filter(|_| profile.blackout_on_leave) {
+                    left + Duration::from_millis(profile.blackout_leave_delay_milliseconds.into())
+                } else {
+                    self.last_movement
+                        + Duration::from_millis(profile.idle_blackout_milliseconds.into())
+                };
             self.overlay_animation
                 .set_target(1.0, profile.close_duration(), started);
         } else {
@@ -1156,17 +1155,14 @@ fn cursor_actions(
     profile: &Profile,
 ) -> CursorActions {
     let away = !inside && outside_ms >= u64::from(profile.leave_delay_milliseconds);
-    let idle = matches!(settings.mode, Mode::Daily | Mode::Custom)
-        && idle_ms >= u64::from(profile.idle_blackout_milliseconds);
-    let blackout = match settings.mode {
-        Mode::Off => false,
-        Mode::Movie => away,
-        // Outside the screen, a shorter idle timeout must not cut the leave delay short.
-        Mode::Daily | Mode::Custom if !inside && profile.blackout_on_leave => {
+    let idle = idle_ms >= u64::from(profile.idle_blackout_milliseconds);
+    // Outside the screen, a shorter idle timeout must not cut the leave delay short.
+    let blackout = settings.mode != Mode::Off
+        && if !inside && profile.blackout_on_leave {
             outside_ms >= u64::from(profile.blackout_leave_delay_milliseconds)
-        }
-        Mode::Daily | Mode::Custom => idle,
-    };
+        } else {
+            idle
+        };
     let brightness = if !settings.hardware_dimming_enabled || settings.mode == Mode::Off {
         None
     } else if away || idle {
@@ -1934,6 +1930,14 @@ mod tests {
             cursor_actions(&settings, true, 0, 30_000, &profile).brightness,
             Some(BrightnessIntent::Dimmed)
         );
+        assert_eq!(
+            cursor_actions(&settings, false, 4999, 0, &profile).brightness,
+            None
+        );
+    }
+
+    #[test]
+    fn movie_dims_after_half_a_second_and_blacks_out_after_one_second() {
         let movie = AppSettings {
             screen: crate::config::ScreenSettings {
                 mode: Mode::Movie,
@@ -1941,14 +1945,22 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(
-            cursor_actions(&movie, true, 0, 30_000, &profile).brightness,
-            Some(BrightnessIntent::Restored)
-        );
-        assert_eq!(
-            cursor_actions(&settings, false, 1499, 0, &profile).brightness,
-            None
-        );
+        let profile = movie.get_effective_profile();
+        for (inside, outside, idle, brightness, blackout) in [
+            (false, 499, 0, None, false),
+            (false, 500, 0, Some(BrightnessIntent::Dimmed), false),
+            (false, 999, 0, Some(BrightnessIntent::Dimmed), false),
+            (false, 1000, 0, Some(BrightnessIntent::Dimmed), true),
+            (true, 0, 999, Some(BrightnessIntent::Restored), false),
+            (true, 0, 1000, Some(BrightnessIntent::Dimmed), true),
+            (true, 0, 0, Some(BrightnessIntent::Restored), false),
+        ] {
+            let actions = cursor_actions(&movie, inside, outside, idle, &profile);
+            assert_eq!(
+                (actions.brightness, actions.blackout),
+                (brightness, blackout)
+            );
+        }
     }
 
     #[test]
@@ -2138,7 +2150,7 @@ mod tests {
         settings.enabled = true;
         settings.hardware_dimming_enabled = false;
         settings.mode = Mode::Custom;
-        settings.custom_profile.idle_blackout_milliseconds = 1000;
+        settings.custom_profile.idle_blackout_milliseconds = 2000;
         let a = Controller::new(&settings, PANEL_A.into(), 0).unwrap();
         let b = Controller::new(&settings, second, 1).unwrap();
         assert!(a.active && b.active);
@@ -2152,8 +2164,8 @@ mod tests {
                 &p.settings.get_effective_profile(),
             )
         };
-        assert!(!actions(&a).blackout);
-        assert!(actions(&b).blackout);
+        assert!(actions(&a).blackout);
+        assert!(!actions(&b).blackout);
     }
 
     #[test]
@@ -2203,10 +2215,11 @@ mod tests {
             })
             .collect();
         let now = Instant::now();
-        let away = now + Duration::from_secs(2);
+        let away = now + Duration::from_secs(1);
         for (i, (panel, rx)) in panels.iter_mut().enumerate() {
             panel.check_cursor(now, &Ok((-50, 50)), false);
-            panel.check_cursor(away, &Ok((-50, 50)), false);
+            // Keep the first screen active while the other three reach the leave delay.
+            panel.check_cursor(away, &Ok((-40, 50)), false);
             if i == 0 {
                 assert!(rx.try_recv().is_err());
                 assert_eq!(panel.overlay_animation.tick(away), None);
@@ -2277,9 +2290,10 @@ mod tests {
             for (inside, outside_ms, idle_ms, blackout) in [
                 (true, 0, 0, false),
                 (false, delay - 1, 0, false),
-                (false, delay, 0, mode == Mode::Movie),
-                (true, 0, idle, matches!(mode, Mode::Daily | Mode::Custom)),
-                (false, delay, idle, mode != Mode::Off),
+                (false, delay, 0, false),
+                (false, 1000, 0, mode == Mode::Movie),
+                (true, 0, idle, mode != Mode::Off),
+                (false, 1000, idle, mode != Mode::Off),
             ] {
                 let actions = cursor_actions(&settings, inside, outside_ms, idle_ms, &profile);
                 assert_eq!(actions.brightness, None);
