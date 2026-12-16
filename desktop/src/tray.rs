@@ -21,7 +21,7 @@ pub const MODES: [(Mode, &str, &str); 4] = [
     (Mode::Daily, "daily", "日常模式"),
     (Mode::Movie, "movie", "观影模式"),
     (Mode::Custom, "custom", "自定义"),
-    (Mode::Off, "off", "关闭自动暗屏"),
+    (Mode::Off, "off", "停用"),
 ];
 
 pub enum Event {
@@ -539,6 +539,11 @@ mod tests {
         let mut menus = ScreenMenus::default();
         menus.sync(&root, &snapshot, true).unwrap();
         assert_eq!(menus.menus.len(), 4);
+        for (_, mode, _, item) in &menus.checks {
+            if *mode == Mode::Off {
+                assert_eq!(item.text(), "停用");
+            }
+        }
         assert_eq!(
             menus
                 .checks
