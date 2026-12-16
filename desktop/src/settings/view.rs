@@ -13,12 +13,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 
-const ACTION_WIDTH: Rems = rems(3.25);
 const SELECT_WIDTH: Rems = rems(13.5);
-
-fn screen_action(button: Button) -> Div {
-    h_flex().w(ACTION_WIDTH).justify_center().child(button)
-}
 
 fn status_dot(active: bool, cx: &App) -> Div {
     div()
@@ -199,7 +194,7 @@ impl Settings {
                             .disabled(self.busy || self.preset_edit.is_some()),
                     ),
                 )
-                .child(screen_action(
+                .child(
                     Button::new("refresh-ddc")
                         .icon(IconName::RotateCw)
                         .accessibility_label("刷新屏幕并检测 DDC")
@@ -213,7 +208,7 @@ impl Settings {
                                 this.error = Some("调光核心未响应".into());
                             }
                         })),
-                )),
+                ),
             false,
         )];
         if let Some(model) = &self.snapshot.recovery_requires_confirmation {
@@ -302,7 +297,7 @@ impl Settings {
                             )
                         })
                         .child(div().w(width).child(field))
-                        .child(screen_action(action.disabled(self.busy))),
+                        .child(action.disabled(self.busy)),
                 ),
         );
         section(IconName::PanelRight, "屏幕与模式", rows, cx)
@@ -690,7 +685,7 @@ impl Settings {
                             )
                             .child(
                                 Button::new("preview-blackout")
-                                    .w(ACTION_WIDTH)
+                                    .w(rems(3.25))
                                     .secondary()
                                     .label(if self.blackout_preview.is_some() {
                                         "停止"

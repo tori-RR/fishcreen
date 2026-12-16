@@ -120,25 +120,22 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
         let screen = window.find("monitor").bounds();
         let style = window.find("blackout-style").bounds();
         assert_eq!(screen.size.width, px(216.));
-        assert_eq!(
-            (screen.left(), screen.right()),
-            (style.left(), style.right())
-        );
+        assert_eq!(screen.size.width, style.size.width);
         for id in ["refresh-ddc", "add-preset"] {
             let button = window.find(id).bounds();
             assert_eq!(button.size, size(px(32.), px(32.)));
             assert_eq!(
-                button.center().x,
-                window.find("preview-blackout").bounds().center().x
+                button.right(),
+                window.find("preview-blackout").bounds().right()
             );
-            assert!(button.left() >= screen.right());
+            assert_eq!(button.left() - screen.right(), px(8.));
         }
         assert!(window.find_all("add-screen").is_empty());
         let toggle = window.find("screen-enabled").bounds();
         let mode = window.find("mode").bounds();
         assert!(toggle.right() < mode.left());
         assert_eq!(toggle.center().y, mode.center().y);
-        assert_eq!((mode.left(), mode.right()), (style.left(), style.right()));
+        assert_eq!((mode.left(), mode.right()), (screen.left(), screen.right()));
         window.click("mode", cx);
         let check = window.find("mode-check").bounds();
         assert!(check.left() >= mode.left() && check.right() < mode.left() + px(40.));
@@ -840,6 +837,10 @@ fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &m
         window.click("rename-preset", cx);
         let name = window.find("preset-name").bounds();
         assert_eq!(
+            window.find("save-preset").bounds().right(),
+            window.find("refresh-ddc").bounds().right()
+        );
+        assert_eq!(
             window.find("save-preset").bounds().size,
             size(px(32.), px(32.))
         );
@@ -939,9 +940,10 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
         let screen = window.find("monitor").bounds();
         assert!(window.find_all("menu-ddc").is_empty());
         let style = window.find("blackout-style").bounds();
+        assert_eq!(screen.size.width, style.size.width);
         assert_eq!(
-            (screen.left(), screen.right()),
-            (style.left(), style.right())
+            window.find("refresh-ddc").bounds().right(),
+            window.find("preview-blackout").bounds().right()
         );
         assert_eq!((mode.left(), mode.right()), (screen.left(), screen.right()));
         assert!(window.find("add-preset").bounds().right() <= px(420.));
