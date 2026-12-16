@@ -335,7 +335,14 @@ mod tests {
     fn blinds_reverse_from_the_current_geometry_and_end_on_plain_frames() {
         use BlackoutStyle::{Blinds, Fade};
         assert_eq!(Profile::daily().close_duration(), Duration::from_secs(5));
-        assert_eq!(Profile::movie().close_duration(), Duration::ZERO);
+        assert_eq!(
+            Profile {
+                blackout_style: BlackoutStyle::Instant,
+                ..Profile::movie()
+            }
+            .close_duration(),
+            Duration::ZERO
+        );
         let profile = Profile {
             blackout_style: Blinds,
             ..Profile::daily()

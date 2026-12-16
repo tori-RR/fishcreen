@@ -8,7 +8,7 @@ pub(crate) mod theme;
 mod view;
 
 use crate::{
-    config::{AppSettings, BlackoutStyle, Mode, Preset, Profile, ThemeMode},
+    config::{AppSettings, BlackoutAppearance, BlackoutStyle, Mode, Preset, Profile, ThemeMode},
     engine::{Engine, PreviewRequest, Snapshot},
     native::{self, Monitor},
     tray::{Event, Operation, MODES},
@@ -199,6 +199,7 @@ struct ScreenEdits {
     mode: Option<Mode>,
     selected_preset: Option<u64>,
     profile: Option<Profile>,
+    builtin_appearance: Option<BlackoutAppearance>,
     hardware_dimming: Option<bool>,
     active: Option<bool>,
     show_whitelisted_apps: Option<bool>,
@@ -216,6 +217,9 @@ impl ScreenEdits {
         }
         if let Some(profile) = &self.profile {
             base.custom_profile.clone_from(profile);
+        }
+        if let Some(appearance) = self.builtin_appearance {
+            base.builtin_appearance = Some(appearance);
         }
         if let Some(enabled) = self.hardware_dimming {
             base.hardware_dimming_enabled = enabled;
@@ -235,11 +239,12 @@ impl ScreenEdits {
         if let Some(id) = self.selected_preset {
             if !presets.iter().any(|p| p.id == id) {
                 self.selected_preset = None;
-                if let Some(active) = previous
-                    .iter()
-                    .find(|p| p.id == id && p.mode == Mode::Custom)
-                {
-                    self.profile = Some(active.profile.clone());
+                if let Some(active) = previous.iter().find(|p| p.id == id) {
+                    if active.mode == Mode::Custom {
+                        self.profile = Some(active.profile.clone());
+                    } else {
+                        self.builtin_appearance = Some(active.profile.appearance());
+                    }
                 }
             }
         }
@@ -537,7 +542,7 @@ impl Settings {
                     let mut profile = Self::profile(&this.draft());
                     if profile.blackout_style != *style {
                         profile.blackout_style = *style;
-                        this.custom(profile, window, cx);
+                        this.change_appearance(profile, window, cx);
                     }
                 }
             }),
@@ -934,6 +939,15 @@ impl Settings {
             }
         }
     }
+    fn change_appearance(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.draft();
+        if draft.selected_preset.is_none() && matches!(draft.mode, Mode::Daily | Mode::Movie) {
+            self.edits.screen.builtin_appearance = Some(profile.appearance());
+            self.sync(window, cx);
+        } else {
+            self.custom(profile, window, cx);
+        }
+    }
     fn custom(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
         self.edits.screen.mode = Some(Mode::Custom);
         self.edits.screen.selected_preset = None;
@@ -956,7 +970,12 @@ impl Settings {
         }
         if spec.ticks(&p) != value {
             spec.write(&mut p, value);
-            self.custom(p, window, cx);
+            match spec.field {
+                Field::SlatCount | Field::SlatClose | Field::SlatBrightness => {
+                    self.change_appearance(p, window, cx)
+                }
+                _ => self.custom(p, window, cx),
+            }
         } else {
             self.sync(window, cx);
         }

@@ -125,8 +125,7 @@ fn set_screen_mode(
     settings.select_screen(id);
     settings.enabled = mode != Mode::Off;
     if settings.enabled {
-        settings.mode = mode;
-        settings.selected_preset = preset;
+        settings.select_mode(mode, preset);
     }
     settings.select_screen(&original);
     Ok(())
@@ -469,6 +468,35 @@ mod tests {
         snapshot.monitors.swap(0, 1);
         menus.sync(&root, &snapshot, false).unwrap();
         assert_eq!((dot(0), dot(1)), (0xff347851, 0xff808080));
+    }
+
+    #[test]
+    fn tray_keeps_the_selected_presets_blinds_across_builtin_modes() {
+        let mut settings = crate::settings::sample().settings;
+        let blinds = config::Profile {
+            blackout_style: config::BlackoutStyle::Blinds,
+            slat_count: 32,
+            slat_brightness: 75,
+            ..Default::default()
+        };
+        settings.presets.push(config::Preset {
+            id: 1,
+            name: "阅读".into(),
+            mode: Mode::Custom,
+            profile: blinds.clone(),
+        });
+        set_screen_mode(&mut settings, "sample-1", Mode::Custom, Some(1)).unwrap();
+        for mode in [Mode::Daily, Mode::Movie] {
+            set_screen_mode(&mut settings, "sample-1", mode, None).unwrap();
+            let screen = settings.for_screen("sample-1");
+            assert_eq!(screen.mode, mode);
+            assert_eq!(screen.selected_preset, None);
+            assert_eq!(
+                screen.get_effective_profile().appearance(),
+                blinds.appearance()
+            );
+            assert_eq!(settings.get_effective_profile(), config::Profile::daily());
+        }
     }
 
     #[test]

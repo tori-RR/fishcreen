@@ -158,7 +158,7 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
         assert_eq!(view.read(cx).draft().target_stable_id, "sample-1");
         assert_eq!(window.find("screen-enabled").checked(), Some(false));
         assert_eq!(window.find("active").checked(), Some(false));
-        assert_eq!(window.find("idle").value(), Some("30"));
+        assert_eq!(window.find("idle").value(), Some("10"));
         window.click("screen-enabled", cx);
         assert_eq!(window.find("hardware-dimming").disabled(), Some(true));
         assert_eq!(window.find("hardware-dimming").checked(), Some(false));
@@ -654,7 +654,7 @@ fn one_second_wait_and_leave_switch_apply_without_hardware_dimming(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
+fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut TestAppContext) {
     use super::BlackoutStyle;
     cx.update(gpui_kit::init);
     let (sender, rx) = async_channel::unbounded();
@@ -683,8 +683,11 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         let draft = view.read(cx).draft();
-        assert_eq!(draft.mode, Mode::Custom);
-        assert_eq!(draft.custom_profile.blackout_style, BlackoutStyle::Blinds);
+        assert_eq!(draft.mode, Mode::Daily);
+        assert_eq!(
+            draft.get_effective_profile().blackout_style,
+            BlackoutStyle::Blinds
+        );
         assert_eq!(window.find("slat-count").value(), Some("16"));
         assert!(
             window.find("slat-count").bounds().top()
@@ -706,11 +709,16 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
-        assert_eq!(view.read(cx).draft().custom_profile.slat_count, 47);
+        assert_eq!(view.read(cx).draft().get_effective_profile().slat_count, 47);
         assert_eq!(window.find("slat-close").value(), Some("3.0"));
         assert_eq!(window.find("slat-brightness").value(), Some("0"));
         window.within("slat-tabs").click(1usize, cx);
-        assert!(view.read(cx).draft().custom_profile.slat_perspective);
+        assert!(
+            view.read(cx)
+                .draft()
+                .get_effective_profile()
+                .slat_perspective
+        );
         for (id, value) in [("slat-close", "5.7"), ("slat-brightness", "62")] {
             assert!(window.find(id).visible(), "{id} outside the window");
             window.click(id, cx);
@@ -723,7 +731,7 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
-        let profile = view.read(cx).draft().screen.custom_profile;
+        let profile = view.read(cx).draft().get_effective_profile();
         assert_eq!(
             (profile.slat_close_milliseconds, profile.slat_brightness),
             (5700, 62)
@@ -736,7 +744,7 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(
-            view.read(cx).draft().custom_profile.blackout_style,
+            view.read(cx).draft().get_effective_profile().blackout_style,
             BlackoutStyle::Instant
         );
         assert!(window.find_all("slat-tabs").is_empty());
@@ -751,6 +759,16 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
         assert_eq!(window.find("slat-count").value(), Some("47"));
         assert_eq!(window.find("slat-brightness").value(), Some("62"));
         assert_eq!(window.find("slat-close").value(), Some("5.7"));
+        assert_eq!(view.read(cx).draft().mode, Mode::Daily);
+        window.click("mode", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(view.read(cx).draft().mode, Mode::Movie);
+        assert_eq!(view.read(cx).draft().get_effective_profile().slat_count, 47);
         window.click("apply", cx);
     })
     .unwrap();
@@ -760,6 +778,11 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     let mut applied = sample();
     applied.settings = edits.merge(applied.settings);
     assert_eq!(applied.settings.get_effective_profile().slat_count, 47);
+    assert_eq!(applied.settings.mode, Mode::Movie);
+    assert_eq!(
+        applied.settings.custom_profile,
+        sample().settings.custom_profile
+    );
     assert!(!applied.settings.hardware_dimming_enabled);
     let profile = applied.settings.get_effective_profile();
     assert_eq!(profile.blackout_style, BlackoutStyle::Blinds);
@@ -770,15 +793,99 @@ fn blackout_picker_applies_blinds_as_a_custom_profile(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert!(!view.read(cx).dirty());
-        let mut movie = sample();
-        movie.settings.mode = Mode::Movie;
-        view.update(cx, |s, cx| s.refresh(movie, false, false, window, cx));
+        window.click("mode", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert_eq!(view.read(cx).draft().mode, Mode::Daily);
         assert_eq!(
             view.read(cx).blackout_style.read(cx).selected_value(),
-            Some(&BlackoutStyle::Instant)
+            Some(&BlackoutStyle::Blinds)
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn saving_daily_as_a_named_preset_snapshots_the_style(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(1800.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("blackout-style", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("add-preset", cx);
+        window.click("save-preset", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Presets(items), Some(reply)) = rx.try_recv().unwrap() else {
+        panic!("expected preset");
+    };
+    assert_eq!(items[0].mode, Mode::Daily);
+    assert_eq!(
+        items[0].profile.blackout_style,
+        super::BlackoutStyle::Blinds
+    );
+    let mut saved = sample();
+    saved.settings.replace_presets(items);
+    reply.try_send(Ok((saved, false))).unwrap();
+    cx.run_until_parked();
+    let choose = |cx: &mut TestAppContext, mode, preset| {
+        cx.update(|cx| {
+            view.read(cx).mode.clone().update(cx, |_, cx| {
+                cx.emit(super::SelectEvent::<super::presets::ModeList>::Confirm(
+                    Some((mode, preset)),
+                ));
+            });
+        });
+        cx.run_until_parked();
+    };
+    choose(cx, Mode::Movie, None);
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            view.read(cx).draft().get_effective_profile().blackout_style,
+            super::BlackoutStyle::Blinds
+        );
+        window.click("blackout-style", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let draft = view.read(cx).draft();
+        assert_eq!(draft.mode, Mode::Movie);
+        assert_eq!(
+            draft.get_effective_profile().blackout_style,
+            super::BlackoutStyle::Fade
+        );
+    });
+    choose(cx, Mode::Daily, Some(1));
+    choose(cx, Mode::Daily, None);
+    cx.update(|cx| {
+        let draft = view.read(cx).draft();
+        assert_eq!(draft.mode, Mode::Daily);
+        assert_eq!(draft.selected_preset, None);
+        assert_eq!(
+            draft.get_effective_profile().blackout_style,
+            super::BlackoutStyle::Blinds
+        );
+    });
 }
 
 #[gpui_kit::test]

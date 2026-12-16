@@ -179,8 +179,12 @@ impl Settings {
         let mode = cx.new(|cx| SelectState::new(items, index, window, cx).searchable(false));
         let subscription = cx.subscribe_in(&mode, window, |this, _, event, window, cx| {
             if let SelectEvent::Confirm(Some((mode, preset))) = event {
-                this.edits.screen.mode = Some(*mode);
-                this.edits.screen.selected_preset = *preset;
+                // Switch from the current draft, including any unsaved style edits.
+                let mut draft = this.draft();
+                draft.select_mode(*mode, *preset);
+                this.edits.screen.mode = Some(draft.mode);
+                this.edits.screen.selected_preset = draft.selected_preset;
+                this.edits.screen.builtin_appearance = draft.builtin_appearance;
                 for n in &mut this.numbers {
                     n.pending = false;
                 }

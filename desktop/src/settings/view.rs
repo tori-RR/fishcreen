@@ -726,7 +726,7 @@ impl Settings {
                             let mut profile = Self::profile(&this.draft());
                             if profile.slat_perspective != (*index == 1) {
                                 profile.slat_perspective = *index == 1;
-                                this.custom(profile, window, cx);
+                                this.change_appearance(profile, window, cx);
                             }
                         }));
                     rows.push(row(

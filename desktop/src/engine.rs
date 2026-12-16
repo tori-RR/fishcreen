@@ -1962,7 +1962,7 @@ mod tests {
                     idle_blackout_milliseconds: 1000,
                     blackout_style: crate::config::BlackoutStyle::Blinds,
                     slat_close_milliseconds: 2000,
-                    ..Profile::daily()
+                    ..Profile::default()
                 },
                 ..Default::default()
             },
@@ -2176,6 +2176,10 @@ mod tests {
         let mut settings = AppSettings {
             screen: crate::config::ScreenSettings {
                 mode: Mode::Movie,
+                custom_profile: Profile {
+                    blackout_style: crate::config::BlackoutStyle::Instant,
+                    ..Profile::default()
+                },
                 ..Default::default()
             },
             ..Default::default()

@@ -72,12 +72,7 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default() -> Self {
-        Self::daily()
-    }
-}
-
-impl Profile {
-    pub fn daily() -> Self {
+        // Keep missing fields in older custom profiles independent of Daily.
         Self {
             leave_delay_milliseconds: 1500,
             idle_blackout_milliseconds: 30_000,
@@ -97,12 +92,59 @@ impl Profile {
             brightness_fade_exponent: 2.4,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BlackoutAppearance {
+    blackout_style: BlackoutStyle,
+    slat_count: u32,
+    slat_perspective: bool,
+    slat_brightness: u32,
+    slat_close_milliseconds: u32,
+}
+
+impl Default for BlackoutAppearance {
+    fn default() -> Self {
+        Profile::default().appearance()
+    }
+}
+
+impl Profile {
+    pub fn daily() -> Self {
+        Self {
+            leave_delay_milliseconds: 5000,
+            idle_blackout_milliseconds: 10_000,
+            blackout_recovery_milliseconds: 1000,
+            brightness_recovery_milliseconds: 100,
+            brightness_recovery_frames: 10,
+            brightness_fade_duration_milliseconds: 100,
+            brightness_fade_exponent: 3.0,
+            ..Self::default()
+        }
+    }
 
     pub fn movie() -> Self {
-        Self {
-            blackout_style: BlackoutStyle::Instant,
-            ..Self::daily()
+        Self::default()
+    }
+
+    pub fn appearance(&self) -> BlackoutAppearance {
+        BlackoutAppearance {
+            blackout_style: self.blackout_style,
+            slat_count: self.slat_count,
+            slat_perspective: self.slat_perspective,
+            slat_brightness: self.slat_brightness,
+            slat_close_milliseconds: self.slat_close_milliseconds,
         }
+    }
+
+    pub fn with_appearance(mut self, appearance: BlackoutAppearance) -> Self {
+        self.blackout_style = appearance.blackout_style;
+        self.slat_count = appearance.slat_count;
+        self.slat_perspective = appearance.slat_perspective;
+        self.slat_brightness = appearance.slat_brightness;
+        self.slat_close_milliseconds = appearance.slat_close_milliseconds;
+        self
     }
 
     pub fn normalize(&mut self) {
@@ -137,7 +179,7 @@ impl Profile {
         self.brightness_fade_exponent = if self.brightness_fade_exponent.is_finite() {
             self.brightness_fade_exponent.clamp(1.0, 4.0)
         } else {
-            Self::daily().brightness_fade_exponent
+            Self::default().brightness_fade_exponent
         };
     }
 }
@@ -177,6 +219,8 @@ pub struct ScreenSettings {
     #[serde(skip_serializing)]
     pub app_whitelist: Vec<String>,
     pub custom_profile: Profile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin_appearance: Option<BlackoutAppearance>,
 }
 
 impl Default for ScreenSettings {
@@ -190,7 +234,8 @@ impl Default for ScreenSettings {
             show_active_window: false,
             show_whitelisted_apps: false,
             app_whitelist: Vec::new(),
-            custom_profile: Profile::daily(),
+            custom_profile: Profile::default(),
+            builtin_appearance: None,
         }
     }
 }
@@ -324,6 +369,11 @@ impl AppSettings {
                 .app_whitelist
                 .retain(|path| Path::new(path).is_absolute() && seen.insert(path.to_lowercase()));
             screen.custom_profile.normalize();
+            if let Some(appearance) = &mut screen.builtin_appearance {
+                let mut profile = Profile::default().with_appearance(*appearance);
+                profile.normalize();
+                *appearance = profile.appearance();
+            }
             if !self
                 .presets
                 .iter()
@@ -351,6 +401,8 @@ impl AppSettings {
                 if !presets.iter().any(|p| p.id == active.id) {
                     if screen.mode == Mode::Custom {
                         screen.custom_profile = active.profile.clone();
+                    } else {
+                        screen.builtin_appearance = Some(active.profile.appearance());
                     }
                     screen.selected_preset = None;
                 }
@@ -359,15 +411,29 @@ impl AppSettings {
         self.presets = presets;
     }
 
-    pub fn get_effective_profile(&self) -> Profile {
-        match self.mode {
-            Mode::Movie => Profile::movie(),
-            Mode::Custom => self
-                .active_preset()
-                .map_or(&self.custom_profile, |p| &p.profile)
-                .clone(),
-            Mode::Daily | Mode::Off => Profile::daily(),
+    pub fn select_mode(&mut self, mode: Mode, preset: Option<u64>) {
+        if preset.is_none() && matches!(mode, Mode::Daily | Mode::Movie) {
+            self.builtin_appearance = Some(self.get_effective_profile().appearance());
         }
+        self.mode = mode;
+        self.selected_preset = preset;
+    }
+
+    pub fn get_effective_profile(&self) -> Profile {
+        // A named preset is a snapshot, even when created from Daily or Movie.
+        if let Some(preset) = self.active_preset() {
+            return preset.profile.clone();
+        }
+        let profile = match self.mode {
+            Mode::Movie => Profile::movie(),
+            Mode::Custom => return self.custom_profile.clone(),
+            Mode::Daily => Profile::daily(),
+            Mode::Off => return Profile::daily(),
+        };
+        profile.with_appearance(
+            self.builtin_appearance
+                .unwrap_or_else(|| self.custom_profile.appearance()),
+        )
     }
 }
 
@@ -947,6 +1013,69 @@ mod tests {
     }
 
     #[test]
+    fn daily_uses_short_transitions_without_changing_movie_timing() {
+        let p = AppSettings::default().get_effective_profile();
+        assert_eq!(p.leave_delay_milliseconds, 5000);
+        assert_eq!(p.idle_blackout_milliseconds, 10_000);
+        assert!(!p.blackout_on_leave);
+        assert_eq!(p.blackout_recovery_milliseconds, 1000);
+        assert!(p.brightness_fade_enabled);
+        assert_eq!(p.brightness_fade_duration_milliseconds, 100);
+        assert_eq!(p.brightness_fade_frames, 30);
+        assert_eq!(p.brightness_fade_exponent, 3.);
+        assert_eq!(p.brightness_recovery_milliseconds, 100);
+        assert_eq!(p.brightness_recovery_frames, 10);
+        assert_eq!(Profile::movie().leave_delay_milliseconds, 1500);
+    }
+
+    #[test]
+    fn switching_back_to_builtins_carries_only_the_current_screens_appearance() {
+        let mut settings = AppSettings::default();
+        settings.custom_profile.blackout_style = BlackoutStyle::Instant;
+        let blinds = Profile {
+            blackout_style: BlackoutStyle::Blinds,
+            slat_perspective: true,
+            slat_count: 29,
+            slat_brightness: 65,
+            slat_close_milliseconds: 4200,
+            ..Profile::daily()
+        };
+        settings.presets.push(Preset {
+            id: 7,
+            name: "百叶窗".into(),
+            mode: Mode::Daily,
+            profile: blinds.clone(),
+        });
+        settings.select_mode(Mode::Daily, Some(7));
+        assert_eq!(settings.get_effective_profile(), blinds);
+        settings.select_mode(Mode::Movie, None);
+        assert_eq!(
+            settings.get_effective_profile(),
+            Profile::movie().with_appearance(blinds.appearance())
+        );
+        settings.select_screen("another");
+        assert_eq!(
+            settings.get_effective_profile().blackout_style,
+            BlackoutStyle::Fade
+        );
+        let mut restored = json_round_trip(&settings).for_screen("DELA0E7");
+        restored.select_mode(Mode::Daily, None);
+        assert_eq!(restored.get_effective_profile(), blinds);
+        restored.select_mode(Mode::Custom, None);
+        assert_eq!(
+            restored.get_effective_profile().blackout_style,
+            BlackoutStyle::Instant
+        );
+        restored.select_mode(Mode::Daily, None);
+        assert_eq!(
+            restored.get_effective_profile().blackout_style,
+            BlackoutStyle::Instant
+        );
+        restored.select_mode(Mode::Daily, Some(7));
+        assert_eq!(restored.get_effective_profile(), blinds);
+    }
+
+    #[test]
     fn custom_changes_do_not_modify_fixed_presets() {
         let mut settings = AppSettings::default();
         settings
@@ -989,7 +1118,7 @@ mod tests {
         assert_eq!(parse_legacy_settings("movie\r\n").mode, Mode::Movie);
         assert_eq!(
             parse_legacy_settings("Mode=Custom\n").custom_profile,
-            Profile::daily()
+            Profile::default()
         );
     }
 
