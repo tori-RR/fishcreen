@@ -169,7 +169,34 @@ fn render(role: &[u16], model: &[u16], mut font: LOGFONTW, dpi: u32, dark: bool)
     if dpi == 0 {
         return None;
     }
-    let width = (94 * dpi / 96) as i32;
+    // A twelve-character label can be much wider than twelve average glyphs.
+    // Size the bitmap to the actual caption, including any trailing ellipsis.
+    font.lfQuality = ANTIALIASED_QUALITY;
+    let mut caption = font;
+    caption.lfHeight = font.lfHeight * 7 / 8;
+    let dc = unsafe { CreateCompatibleDC(null_mut()) };
+    if dc.is_null() {
+        return None;
+    }
+    let mut measured = RECT::default();
+    unsafe {
+        let small = CreateFontIndirectW(&caption);
+        if small.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let previous = SelectObject(dc, small);
+        DrawTextW(
+            dc,
+            model.as_ptr(),
+            model.len() as i32,
+            &mut measured,
+            DT_CALCRECT | DT_HIDEPREFIX | DT_SINGLELINE,
+        );
+        SelectObject(dc, previous);
+        DeleteObject(small);
+    }
+    let width = ((94 * dpi / 96) as i32).max(measured.right + 2);
     let half = ((17 * dpi / 96) as i32).max(font.lfHeight.abs() + 3);
     let height = half * 2;
     let mut info = BITMAPINFO::default();
@@ -182,23 +209,16 @@ fn render(role: &[u16], model: &[u16], mut font: LOGFONTW, dpi: u32, dark: bool)
     unsafe {
         let bitmap = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if bitmap.is_null() {
+            DeleteDC(dc);
             return None;
         }
         let image = Bitmap(bitmap);
-        let dc = CreateCompatibleDC(null_mut());
-        if dc.is_null() {
-            return None;
-        }
         let old = SelectObject(dc, bitmap);
         PatBlt(dc, 0, 0, width, height, BLACKNESS);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, 0xffffff);
-        font.lfQuality = ANTIALIASED_QUALITY;
         let mut ok = !old.is_null();
-        for (top, line) in [(0, role), (half, model)] {
-            if top > 0 {
-                font.lfHeight = font.lfHeight * 7 / 8;
-            }
+        for (top, line, font) in [(0, role, font), (half, model, caption)] {
             let hfont = CreateFontIndirectW(&font);
             if hfont.is_null() {
                 ok = false;
@@ -251,7 +271,7 @@ mod tests {
         let menu = Menu::new();
         menu.append(&MenuItem::new("Settings", true, None)).unwrap();
         menu.append(&PredefinedMenuItem::separator()).unwrap();
-        let label = "副屏1\u{3000}小米A1";
+        let label = "副屏1\u{3000}WWWWWWWWWWWW...";
         let screen = Submenu::new(label, true);
         screen.set_icon(Some(crate::tray::screen_dot(0x92c8a6).unwrap()));
         menu.append(&screen).unwrap();
@@ -286,6 +306,7 @@ mod tests {
                 0
             );
             let count = (bitmap.bmWidth * bitmap.bmHeight) as usize;
+            assert!(bitmap.bmWidth > (94 * dpi / 96) as i32);
             let mut pixels = vec![0u32; count];
             let bytes = (count * 4) as i32;
             assert_eq!(

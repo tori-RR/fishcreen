@@ -156,11 +156,12 @@ struct ScreenMenus {
 
 fn short_model(name: &str) -> String {
     use unicode_width::UnicodeWidthChar;
-    let mut remaining = 6;
+    let mut remaining = 12;
     let mut model = String::new();
     for ch in name.trim().chars().filter(|c| !c.is_control()) {
         let width = ch.width().unwrap_or(0);
         if width > remaining {
+            model.truncate(model.trim_end().len());
             model.push_str("...");
             break;
         }
@@ -287,7 +288,7 @@ pub fn start(
     let mut screens = ScreenMenus::default();
     screens.sync(&menu, &engine.snapshot(), dark)?;
     menu.append(&PredefinedMenuItem::separator())?;
-    let startup = CheckMenuItem::with_id("startup", "开机自动启动", true, false, None);
+    let startup = CheckMenuItem::with_id("startup", "开机启动", true, false, None);
     menu.append_items(&[
         &startup,
         &PredefinedMenuItem::separator(),
@@ -410,15 +411,18 @@ mod tests {
         snapshot.monitors[1].name = "Generic PnP Monitor".into();
         snapshot.monitors[2].name = "小米A1".into();
         snapshot.monitors[3].name = "小米显示器".into();
-        assert_eq!(short_model("C1234屏"), "C1234...");
-        assert_eq!(short_model("123456"), "123456");
+        assert_eq!(short_model("123456789012"), "123456789012");
+        assert_eq!(short_model("1234567890123"), "123456789012...");
+        assert_eq!(short_model("12345678901屏"), "12345678901...");
+        assert_eq!(short_model("甲乙丙丁戊己"), "甲乙丙丁戊己");
+        assert_eq!(short_model("甲乙丙丁戊己庚"), "甲乙丙丁戊己...");
         assert_eq!(
             screen_labels(&snapshot),
             [
-                ("sample-1".into(), "主屏\u{3000}Generi...".into()),
-                ("sample".into(), "副屏1\u{3000}Dell S...".into()),
+                ("sample-1".into(), "主屏\u{3000}Generic PnP...".into()),
+                ("sample".into(), "副屏1\u{3000}Dell S2417DG".into()),
                 ("sample-2".into(), "副屏2\u{3000}小米A1".into()),
-                ("sample-3".into(), "副屏3\u{3000}小米显...".into()),
+                ("sample-3".into(), "副屏3\u{3000}小米显示器".into()),
             ]
         );
     }

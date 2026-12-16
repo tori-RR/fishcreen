@@ -808,7 +808,7 @@ impl Settings {
                     ),
                     toggle(
                         "startup",
-                        "开机自动启动",
+                        "开机启动",
                         self.edits.startup.unwrap_or(self.startup),
                         false,
                         |this, v, _, cx| {
