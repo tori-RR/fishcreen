@@ -156,17 +156,23 @@ struct ScreenMenus {
 
 fn short_model(name: &str) -> String {
     use unicode_width::UnicodeWidthChar;
-    let mut remaining = 12;
+    const PREFIX_WIDTH: usize = 12;
+    const FULL_WIDTH: usize = 14;
+    let mut width = 0;
+    let mut prefix_end = 0;
     let mut model = String::new();
     for ch in name.trim().chars().filter(|c| !c.is_control()) {
-        let width = ch.width().unwrap_or(0);
-        if width > remaining {
+        width += ch.width().unwrap_or(0);
+        if width > FULL_WIDTH {
+            model.truncate(prefix_end);
             model.truncate(model.trim_end().len());
             model.push_str("...");
             break;
         }
-        remaining -= width;
         model.push(ch);
+        if width <= PREFIX_WIDTH {
+            prefix_end = model.len();
+        }
     }
     model
 }
@@ -406,16 +412,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_names_up_to_fourteen_columns_stay_intact() {
+        for name in [
+            "123456789012",
+            "1234567890123",
+            "12345678901234",
+            "12345678901屏",
+            "甲乙丙丁戊己庚",
+        ] {
+            assert_eq!(short_model(name), name);
+        }
+        assert_eq!(short_model("123456789012345"), "123456789012...");
+        assert_eq!(short_model("12345678901屏幕"), "12345678901...");
+        assert_eq!(short_model("甲乙丙丁戊己庚辛"), "甲乙丙丁戊己...");
+    }
+
+    #[test]
     fn display_roles_follow_primary_and_keep_the_screen_id() {
         let mut snapshot = crate::settings::sample();
         snapshot.monitors[1].name = "Generic PnP Monitor".into();
         snapshot.monitors[2].name = "小米A1".into();
         snapshot.monitors[3].name = "小米显示器".into();
-        assert_eq!(short_model("123456789012"), "123456789012");
-        assert_eq!(short_model("1234567890123"), "123456789012...");
-        assert_eq!(short_model("12345678901屏"), "12345678901...");
-        assert_eq!(short_model("甲乙丙丁戊己"), "甲乙丙丁戊己");
-        assert_eq!(short_model("甲乙丙丁戊己庚"), "甲乙丙丁戊己...");
         assert_eq!(
             screen_labels(&snapshot),
             [
