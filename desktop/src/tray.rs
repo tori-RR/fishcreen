@@ -185,7 +185,7 @@ fn screen_labels(snapshot: &Snapshot) -> Vec<(String, String)> {
             };
             (
                 m.stable_id.clone(),
-                format!("{role}\t{}", short_model(&m.name)),
+                format!("{role}\u{3000}{}", short_model(&m.name)),
             )
         })
         .collect()
@@ -302,7 +302,7 @@ pub fn start(
         .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)
         .build()?;
-    screen_rows::install(&icon, &menu);
+    screen_rows::install(&icon, &menu, dark);
     let clicks = tx.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {
@@ -379,6 +379,7 @@ pub fn start(
                 cx.update(|cx| settings::theme::resolve(mode, cx.window_appearance()).is_dark());
             if system_changed || dark != next {
                 native::appearance::set_menu_theme(next);
+                screen_rows::install(&icon, &menu, next);
             }
             if dark != next {
                 match Icon::from_resource(native::appearance::icon_id(next), None)
@@ -414,10 +415,10 @@ mod tests {
         assert_eq!(
             screen_labels(&snapshot),
             [
-                ("sample-1".into(), "主屏\tGeneri...".into()),
-                ("sample".into(), "副屏1\tDell S...".into()),
-                ("sample-2".into(), "副屏2\t小米A1".into()),
-                ("sample-3".into(), "副屏3\t小米显...".into()),
+                ("sample-1".into(), "主屏\u{3000}Generi...".into()),
+                ("sample".into(), "副屏1\u{3000}Dell S...".into()),
+                ("sample-2".into(), "副屏2\u{3000}小米A1".into()),
+                ("sample-3".into(), "副屏3\u{3000}小米显...".into()),
             ]
         );
     }
