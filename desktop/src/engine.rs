@@ -532,7 +532,7 @@ impl Runtime {
                     && panel.attempts < MAX_ATTEMPTS
                     && panel.retry_after.is_some_and(|at| Instant::now() >= at)
                 {
-                    panel.queue_brightness();
+                    panel.retry_brightness();
                 }
             }
             self.publish();
@@ -847,7 +847,6 @@ impl Controller {
             return;
         };
         let inside = target.bounds.contains(cursor.0, cursor.1);
-        let can_dim = target.ddc_brightness == Some(true);
         let profile = self.settings.get_effective_profile();
         if self.previous_cursor != Some(cursor) {
             self.previous_cursor = Some(cursor);
@@ -862,10 +861,7 @@ impl Controller {
         };
         let idle_ms = now.duration_since(self.last_movement).as_millis() as u64;
         let actions = cursor_actions(&self.settings, inside, outside_ms, idle_ms, &profile);
-        if let Some(intent) = actions
-            .brightness
-            .filter(|&intent| !blocked && (can_dim || intent == BrightnessIntent::Restored))
-        {
+        if let Some(intent) = actions.brightness.filter(|_| !blocked) {
             self.transition(intent, false, false);
         }
         // Decide once per sample. Movement on another screen must not
@@ -887,7 +883,19 @@ impl Controller {
         }
     }
 
+    fn can_dim(&self) -> bool {
+        self.active
+            && self.settings.hardware_dimming_enabled
+            && self
+                .monitor
+                .as_ref()
+                .is_some_and(|m| m.ddc_brightness == Some(true))
+    }
+
     fn transition(&mut self, intent: BrightnessIntent, immediate: bool, force: bool) {
+        if intent == BrightnessIntent::Dimmed && !self.can_dim() {
+            return;
+        }
         // Repeated cursor samples are not a new operation and must not cancel restoration.
         if !self.intent.transition(intent, force) {
             return;
@@ -903,6 +911,16 @@ impl Controller {
         // A forced transition cancels in-flight work even when dimming is now off.
         // Only send a restore if a dim was attempted or a recovery record exists.
         if self.may_need_restore {
+            self.queue_brightness();
+        }
+    }
+
+    fn retry_brightness(&mut self) {
+        // A manual DDC refresh can invalidate a queued dim retry. A previous
+        // attempt may still need to restore the original hardware brightness.
+        if self.intent.current == BrightnessIntent::Dimmed && !self.can_dim() {
+            self.transition(BrightnessIntent::Restored, true, true);
+        } else {
             self.queue_brightness();
         }
     }
@@ -2087,7 +2105,22 @@ mod tests {
             panel.restore();
             assert!(rx.try_recv().is_err());
         }
-        panel.may_need_restore = true;
+        // A dim request made before a capability refresh must not be retried
+        // against an unavailable device, even with the setting still enabled.
+        assert!(panel.settings.hardware_dimming_enabled);
+        monitor.ddc_brightness = Some(true);
+        panel.update_monitor(std::slice::from_ref(&monitor));
+        panel.transition(BrightnessIntent::Dimmed, false, false);
+        assert!(
+            matches!(rx.try_recv(), Ok(WorkerCommand::Change(req)) if req.intent == BrightnessIntent::Dimmed)
+        );
+        monitor.ddc_brightness = Some(false);
+        panel.update_monitor(&[monitor]);
+        panel.operation_pending = false;
+        panel.retry_brightness();
+        assert!(
+            matches!(rx.try_recv(), Ok(WorkerCommand::Change(req)) if req.intent == BrightnessIntent::Restored && req.immediate)
+        );
         panel.restore();
         let WorkerCommand::Change(request) = rx.try_recv().unwrap() else {
             panic!()

@@ -13,6 +13,13 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 
+const ACTION_WIDTH: Rems = rems(3.25);
+const SELECT_WIDTH: Rems = rems(13.5);
+
+fn screen_action(button: Button) -> Div {
+    h_flex().w(ACTION_WIDTH).justify_center().child(button)
+}
+
 fn status_dot(active: bool, cx: &App) -> Div {
     div()
         .size_1p5()
@@ -41,15 +48,15 @@ impl ScreenChoice {
             .min_w_0()
             .gap_0p5()
             .child(self.clone())
-            .child(self.info.line(true, cx).pl(rems(0.875)))
+            .child(self.info.line(cx).pl(rems(0.875)))
     }
 }
 
 impl ScreenInfo {
-    fn line(&self, in_menu: bool, cx: &App) -> Div {
+    fn line(&self, cx: &App) -> Div {
         let ddc = self.ddc == Some(true);
         let badge = h_flex()
-            .id(if in_menu { "menu-ddc" } else { "screen-ddc" })
+            .id("menu-ddc")
             .flex_shrink_0()
             .gap_1()
             .text_xs()
@@ -61,9 +68,7 @@ impl ScreenInfo {
             .child("DDC")
             .test_support();
         h_flex()
-            .gap_x_2()
-            .gap_y_1()
-            .when(!in_menu, |e| e.flex_wrap())
+            .gap_1()
             .child(hint(self.detail.clone(), cx).flex_shrink_0())
             .child(badge)
     }
@@ -177,31 +182,24 @@ impl Settings {
             )
     }
 
-    fn screens(&self, draft: &AppSettings, compact: bool, cx: &Context<Self>) -> Div {
-        let width = if compact { rems(14.25) } else { rems(19.) };
-        let monitor = self
-            .snapshot
-            .monitors
-            .iter()
-            .find(|m| m.stable_id.eq_ignore_ascii_case(&draft.target_stable_id));
+    fn screens(&self, draft: &AppSettings, width: Rems, cx: &Context<Self>) -> Div {
         let mut rows = vec![row(
             "选择屏幕",
-            Some(ScreenInfo::new(monitor).line(false, cx)),
+            None,
             h_flex()
-                .w(width)
                 .flex_shrink_0()
                 .gap_2()
                 .child(
-                    div().flex_1().min_w_0().child(
+                    div().w(width).child(
                         Select::new(&self.monitor)
                             .id("monitor")
                             .accessibility_label("选择屏幕")
-                            .when(compact, |e| e.menu_width(rems(16.5)))
+                            .menu_width(SELECT_WIDTH)
                             .w_full()
                             .disabled(self.busy || self.preset_edit.is_some()),
                     ),
                 )
-                .child(
+                .child(screen_action(
                     Button::new("refresh-ddc")
                         .icon(IconName::RotateCw)
                         .accessibility_label("刷新屏幕并检测 DDC")
@@ -215,7 +213,7 @@ impl Settings {
                                 this.error = Some("调光核心未响应".into());
                             }
                         })),
-                ),
+                )),
             false,
         )];
         if let Some(model) = &self.snapshot.recovery_requires_confirmation {
@@ -271,30 +269,25 @@ impl Settings {
                 }))
         };
         rows.push(
-            v_flex()
+            h_flex()
+                .min_h(rems(3.5))
                 .py_3()
-                .gap_3()
+                .justify_between()
+                .gap_2()
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .child(div().font_weight(FontWeight::MEDIUM).child("运行模式"))
-                        .child(
-                            Switch::new("screen-enabled")
-                                .accessibility_label("启用当前屏幕")
-                                .checked(draft.enabled)
-                                .disabled(self.busy)
-                                .on_change(cx.listener(|this, checked, _, cx| {
-                                    this.edits.screen.enabled = (*checked
-                                        != this.snapshot.settings.enabled)
-                                        .then_some(*checked);
-                                    this.changed(cx);
-                                })),
-                        ),
+                    Switch::new("screen-enabled")
+                        .accessibility_label("启用当前屏幕")
+                        .checked(draft.enabled)
+                        .disabled(self.busy)
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            this.edits.screen.enabled =
+                                (*checked != this.snapshot.settings.enabled).then_some(*checked);
+                            this.changed(cx);
+                        })),
                 )
                 .child(
                     h_flex()
-                        .w_full()
-                        .justify_end()
+                        .flex_shrink_0()
                         .gap_2()
                         .when_some(draft.selected_preset.filter(|_| !naming), |e, id| {
                             e.child(
@@ -308,14 +301,8 @@ impl Settings {
                                     })),
                             )
                         })
-                        .child(
-                            h_flex()
-                                .w(width)
-                                .flex_shrink_0()
-                                .gap_2()
-                                .child(div().flex_1().min_w_0().child(field))
-                                .child(action.disabled(self.busy)),
-                        ),
+                        .child(div().w(width).child(field))
+                        .child(screen_action(action.disabled(self.busy))),
                 ),
         );
         section(IconName::PanelRight, "屏幕与模式", rows, cx)
@@ -508,11 +495,13 @@ impl Settings {
     fn content(&self, compact: bool, cx: &Context<Self>) -> Div {
         let draft = self.draft();
         let p = Self::profile(&draft);
-        let width = if compact { rems(10.75) } else { rems(13.5) };
+        let ddc = self.ddc_available();
+        let hardware = ddc && draft.hardware_dimming_enabled;
+        let width = if compact { rems(10.75) } else { SELECT_WIDTH };
         let number = |field: Field| {
             let n = &self.numbers[field as usize];
             let spec = n.spec;
-            let enabled = spec.enabled(&p, draft.hardware_dimming_enabled);
+            let enabled = spec.enabled(&p, hardware);
             let disabled = self.busy || !enabled;
             row(
                 spec.label,
@@ -550,6 +539,7 @@ impl Settings {
             |id: &'static str,
              label: &'static str,
              value: bool,
+             locked: bool,
              update: fn(&mut Self, bool, &mut Window, &mut Context<Self>)| {
                 row(
                     label,
@@ -557,7 +547,7 @@ impl Settings {
                     Switch::new(id)
                         .accessibility_label(label)
                         .checked(value)
-                        .disabled(self.busy)
+                        .disabled(self.busy || locked)
                         .on_change(cx.listener(move |this, checked, window, cx| {
                             update(this, *checked, window, cx)
                         })),
@@ -567,11 +557,12 @@ impl Settings {
         v_flex()
             .gap_6()
             .pb_5()
-            .child(self.screens(&draft, compact, cx))
+            .child(self.screens(&draft, width, cx))
             .child(
                 v_flex()
                     .gap_2()
                     .flex_shrink_0()
+                    .when(!ddc, |group| group.opacity(0.6))
                     .child(
                         h_flex()
                             .justify_between()
@@ -580,9 +571,12 @@ impl Settings {
                             .child(
                                 Switch::new("hardware-dimming")
                                     .accessibility_label("硬件调光")
-                                    .checked(draft.hardware_dimming_enabled)
-                                    .disabled(self.busy)
+                                    .checked(hardware)
+                                    .disabled(self.busy || !ddc)
                                     .on_change(cx.listener(|this, checked, window, cx| {
+                                        if !this.ddc_available() {
+                                            return;
+                                        }
                                         this.edits.screen.hardware_dimming = (*checked
                                             != this.snapshot.settings.hardware_dimming_enabled)
                                             .then_some(*checked);
@@ -590,7 +584,7 @@ impl Settings {
                                     })),
                             ),
                     )
-                    .when(draft.hardware_dimming_enabled, |group| {
+                    .when(hardware || !ddc, |group| {
                         let arrow = if self.advanced {
                             IconName::ChevronDown
                         } else {
@@ -605,7 +599,7 @@ impl Settings {
                             } else {
                                 "展开高级选项"
                             })
-                            .disabled(self.busy)
+                            .disabled(self.busy || !ddc)
                             .child(
                                 h_flex()
                                     .w_full()
@@ -622,7 +616,8 @@ impl Settings {
                             toggle(
                                 "fade-enabled",
                                 "亮度渐变",
-                                p.brightness_fade_enabled,
+                                hardware && p.brightness_fade_enabled,
+                                !ddc,
                                 |this, v, window, cx| {
                                     let mut profile = Self::profile(&this.draft());
                                     profile.brightness_fade_enabled = v;
@@ -639,10 +634,11 @@ impl Settings {
                                 number(Field::RestoreFrames),
                             ]);
                         }
-                        let note = hint(
-                            "硬件亮度通过 DDC 控制。帧数较高时，显示器响应可能延长实际过渡时间。",
-                            cx,
-                        );
+                        let note = hint(if ddc {
+                            "硬件亮度通过 DDC 控制。帧数较高时，显示器响应可能延长实际过渡时间。"
+                        } else {
+                            "DDC 亮度控制不可用，可刷新屏幕重新检测。"
+                        }, cx);
                         group.child(card(rows, cx)).child(note.px_1())
                     }),
             )
@@ -653,6 +649,7 @@ impl Settings {
                         "blackout-on-leave",
                         "失焦生效",
                         p.blackout_on_leave,
+                        false,
                         |this, enabled, window, cx| {
                             if !enabled {
                                 // The input's blur event may still be queued when the row disappears.
@@ -693,6 +690,7 @@ impl Settings {
                             )
                             .child(
                                 Button::new("preview-blackout")
+                                    .w(ACTION_WIDTH)
                                     .secondary()
                                     .label(if self.blackout_preview.is_some() {
                                         "停止"
@@ -751,6 +749,7 @@ impl Settings {
                         "active",
                         "显示活跃应用",
                         draft.show_active_window,
+                        false,
                         |this, v, _, cx| {
                             this.edits.screen.active =
                                 (v != this.snapshot.settings.show_active_window).then_some(v);
@@ -762,6 +761,7 @@ impl Settings {
                             "whitelist-enabled",
                             "显示指定应用",
                             draft.show_whitelisted_apps,
+                            false,
                             |this, enabled, window, cx| {
                                 this.edits.screen.show_whitelisted_apps = (enabled
                                     != this.snapshot.settings.show_whitelisted_apps)
@@ -815,6 +815,7 @@ impl Settings {
                         "startup",
                         "开机自动启动",
                         self.edits.startup.unwrap_or(self.startup),
+                        false,
                         |this, v, _, cx| {
                             this.edits.startup = Some(v);
                             this.changed(cx);

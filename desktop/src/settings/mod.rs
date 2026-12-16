@@ -426,7 +426,7 @@ struct Settings {
     edits: Edits,
     monitor: Entity<SelectState<Vec<ScreenChoice>>>,
     advanced: bool,
-    mode: Entity<SelectState<Vec<ModeChoice>>>,
+    mode: Entity<SelectState<presets::ModeList>>,
     preset_edit: Option<PresetEdit>,
     preset_name: Entity<InputState>,
     blackout_style: Picker<BlackoutStyle>,
@@ -749,6 +749,12 @@ impl Settings {
     fn draft(&self) -> AppSettings {
         self.edits.merge(self.snapshot.settings.clone())
     }
+    fn ddc_available(&self) -> bool {
+        self.snapshot.monitors.iter().any(|monitor| {
+            monitor.stable_id.eq_ignore_ascii_case(&self.edits.selected)
+                && monitor.ddc_brightness == Some(true)
+        })
+    }
     fn profile(settings: &AppSettings) -> Profile {
         match settings.mode {
             Mode::Off => settings.custom_profile.clone(),
@@ -911,13 +917,14 @@ impl Settings {
                 state.set_selected_value(&p.blackout_style, window, cx)
             });
         }
+        let hardware = self.ddc_available() && draft.hardware_dimming_enabled;
         for n in &mut self.numbers {
             let ticks = n.spec.ticks(&p) as f32;
             if n.slider.read(cx).value() != SliderValue::Single(ticks) {
                 n.slider
                     .update(cx, |state, cx| state.set_value(ticks, window, cx));
             }
-            if !n.spec.enabled(&p, draft.hardware_dimming_enabled) {
+            if !n.spec.enabled(&p, hardware) {
                 n.pending = false;
             }
             let text = n.spec.display(&p);
@@ -942,8 +949,11 @@ impl Settings {
     ) {
         // A second input may already contain a new value while its Change
         // event is still queued. Preserve it when syncing the first field.
-        let mut p = self.capture_number_edits(cx);
+        let (mut p, hardware) = self.capture_number_edits(cx);
         self.numbers[spec.field as usize].pending = false;
+        if !spec.enabled(&p, hardware) {
+            return;
+        }
         if spec.ticks(&p) != value {
             spec.write(&mut p, value);
             self.custom(p, window, cx);
@@ -1034,14 +1044,15 @@ impl Settings {
             self.run(Operation::Apply(self.edits.clone()), close, window, cx);
         }
     }
-    fn capture_number_edits(&mut self, cx: &App) -> Profile {
+    fn capture_number_edits(&mut self, cx: &App) -> (Profile, bool) {
         let draft = self.draft();
         let profile = Self::profile(&draft);
+        let hardware = self.ddc_available() && draft.hardware_dimming_enabled;
         for n in &mut self.numbers {
-            n.pending = n.spec.enabled(&profile, draft.hardware_dimming_enabled)
+            n.pending = n.spec.enabled(&profile, hardware)
                 && n.input.read(cx).value().as_ref() != n.spec.display(&profile);
         }
-        profile
+        (profile, hardware)
     }
     fn validate_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.capture_number_edits(cx);

@@ -77,9 +77,7 @@ fn monitor_indicator_tracks_applied_mode_independently_of_ddc(cx: &mut TestAppCo
         let live = window.find("live-status");
         assert!(live.bounds().right() < window.find("cancel").bounds().left());
         assert!(live.bounds().top() > window.find("cancel").bounds().top() - px(5.));
-        let badge = window.find("screen-ddc").bounds();
-        let screen = window.find("monitor").bounds();
-        assert!(badge.right() < screen.left() && badge.top() < screen.bottom());
+        assert!(window.find_all("menu-ddc").is_empty());
         window.click("screen-enabled", cx);
         assert_eq!(
             window.find("monitor").value(),
@@ -120,12 +118,31 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let screen = window.find("monitor").bounds();
-        assert_eq!(screen.size.width, px(264.));
-        assert!(window.find("refresh-ddc").bounds().left() >= screen.right());
-        assert!(window.find_all("add-screen").is_empty());
-        assert!(
-            window.find("screen-enabled").bounds().bottom() < window.find("mode").bounds().top()
+        let style = window.find("blackout-style").bounds();
+        assert_eq!(screen.size.width, px(216.));
+        assert_eq!(
+            (screen.left(), screen.right()),
+            (style.left(), style.right())
         );
+        for id in ["refresh-ddc", "add-preset"] {
+            let button = window.find(id).bounds();
+            assert_eq!(button.size, size(px(32.), px(32.)));
+            assert_eq!(
+                button.center().x,
+                window.find("preview-blackout").bounds().center().x
+            );
+            assert!(button.left() >= screen.right());
+        }
+        assert!(window.find_all("add-screen").is_empty());
+        let toggle = window.find("screen-enabled").bounds();
+        let mode = window.find("mode").bounds();
+        assert!(toggle.right() < mode.left());
+        assert_eq!(toggle.center().y, mode.center().y);
+        assert_eq!((mode.left(), mode.right()), (style.left(), style.right()));
+        window.click("mode", cx);
+        let check = window.find("mode-check").bounds();
+        assert!(check.left() >= mode.left() && check.right() < mode.left() + px(40.));
+        window.press("escape", cx);
         assert!(window.find("open-config").visible());
         window.click("refresh-ddc", cx);
         assert!(matches!(rx.try_recv(), Ok(Event::ProbeDdc)));
@@ -146,7 +163,8 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
         assert_eq!(window.find("active").checked(), Some(false));
         assert_eq!(window.find("idle").value(), Some("30"));
         window.click("screen-enabled", cx);
-        window.click("hardware-dimming", cx);
+        assert_eq!(window.find("hardware-dimming").disabled(), Some(true));
+        assert_eq!(window.find("hardware-dimming").checked(), Some(false));
         window.click("monitor", cx);
         window.press("up", cx);
         window.press("enter", cx);
@@ -170,7 +188,7 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
         ["sample", "sample-1"]
     );
     let other = applied.find_screen("sample-1").unwrap();
-    assert!(!other.hardware_dimming_enabled && !other.show_active_window);
+    assert!(other.hardware_dimming_enabled && !other.show_active_window);
     assert_eq!(other.mode, Mode::Daily);
 }
 
@@ -223,6 +241,55 @@ fn advanced_controls_start_collapsed_and_retain_edits(cx: &mut TestAppContext) {
             .brightness_recovery_frames,
         11
     );
+}
+
+#[gpui_kit::test]
+fn ddc_lock_preserves_preferences_and_leaves_blackout_available(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, _rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(2000.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        let view = view.unwrap();
+        window.render_frame(cx);
+        window.click("advanced", cx);
+        for capability in [Some(false), None, Some(true)] {
+            let mut next = sample();
+            next.monitors[0].ddc_brightness = capability;
+            view.update(cx, |s, cx| s.refresh(next, false, false, window, cx));
+            window.render_frame(cx);
+            let locked = capability != Some(true);
+            assert_eq!(window.find("hardware-dimming").checked(), Some(!locked));
+            for id in ["hardware-dimming", "advanced", "fade-enabled"] {
+                assert_eq!(window.find(id).disabled() == Some(true), locked, "{id}");
+            }
+            for field in [
+                super::Field::Leave,
+                super::Field::Restore,
+                super::Field::Fade,
+                super::Field::FadeFrames,
+                super::Field::Exponent,
+                super::Field::RestoreFrames,
+            ] {
+                let input = &view.read(cx).numbers[field as usize].input;
+                assert_eq!(input.read(cx).is_editable(), !locked, "{field:?}");
+            }
+            assert!(view.read(cx).numbers[super::Field::Idle as usize]
+                .input
+                .read(cx)
+                .is_editable());
+            for id in ["blackout-style", "refresh-ddc", "screen-enabled"] {
+                assert_ne!(window.find(id).disabled(), Some(true), "{id}");
+            }
+            assert!(view.read(cx).draft().hardware_dimming_enabled);
+            assert!(!view.read(cx).dirty());
+        }
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -773,6 +840,10 @@ fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &m
         window.click("rename-preset", cx);
         let name = window.find("preset-name").bounds();
         assert_eq!(
+            window.find("save-preset").bounds().size,
+            size(px(32.), px(32.))
+        );
+        assert_eq!(
             (name.left(), name.right()),
             (monitor.left(), monitor.right())
         );
@@ -799,6 +870,12 @@ fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &m
         );
         window.click("mode", cx);
         let delete = window.find(("delete-preset", 1usize)).bounds();
+        let check = window.find("mode-check").bounds();
+        let selected_delete = window.find(("delete-preset", 2usize)).bounds();
+        assert!(
+            check.right() < selected_delete.left()
+                && check.center().y == selected_delete.center().y
+        );
         let mode = window.find("mode").bounds();
         assert!(
             delete.right() > mode.right() - px(64.) && delete.right() <= mode.right(),
@@ -860,7 +937,12 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
         }
         let mode = window.find("mode").bounds();
         let screen = window.find("monitor").bounds();
-        assert!(window.find("screen-ddc").bounds().right() < screen.left());
+        assert!(window.find_all("menu-ddc").is_empty());
+        let style = window.find("blackout-style").bounds();
+        assert_eq!(
+            (screen.left(), screen.right()),
+            (style.left(), style.right())
+        );
         assert_eq!((mode.left(), mode.right()), (screen.left(), screen.right()));
         assert!(window.find("add-preset").bounds().right() <= px(420.));
     })

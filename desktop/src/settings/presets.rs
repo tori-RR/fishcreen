@@ -1,9 +1,11 @@
 use super::*;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     h_flex, ActiveTheme, Icon, Sizable,
 };
+use gpui_kit::component::{select::SelectDelegate, IndexPath};
 
 pub(super) enum PresetEdit {
     Create,
@@ -22,7 +24,7 @@ impl ModeChoice {
         (settings.mode, settings.selected_preset)
     }
 
-    pub(super) fn items(settings: &AppSettings, cx: &Context<Settings>) -> Vec<Self> {
+    pub(super) fn items(settings: &AppSettings, cx: &Context<Settings>) -> ModeList {
         let builtins = MODES
             .into_iter()
             .filter(|(mode, _, _)| *mode != Mode::Off)
@@ -31,13 +33,15 @@ impl ModeChoice {
                 title: name.into(),
                 owner: cx.weak_entity(),
             });
-        builtins
-            .chain(settings.presets.iter().map(|p| Self {
-                value: (p.mode, Some(p.id)),
-                title: p.name.clone().into(),
-                owner: cx.weak_entity(),
-            }))
-            .collect()
+        ModeList(
+            builtins
+                .chain(settings.presets.iter().map(|p| Self {
+                    value: (p.mode, Some(p.id)),
+                    title: p.name.clone().into(),
+                    owner: cx.weak_entity(),
+                }))
+                .collect(),
+        )
     }
 }
 
@@ -60,26 +64,65 @@ impl SelectItem for ModeChoice {
                 .into_any_element(),
         )
     }
+}
 
-    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Some(id) = self.value.1 else {
-            return div().child(self.title.clone()).into_any_element();
-        };
-        let delete = self.owner.clone();
-        h_flex()
-            // Select wraps the item in a content-sized, shrinking label.
-            // Request the full column, then constrain it to the popup row.
-            .w(rems(46.))
-            .max_w_full()
+// GPUI Kit's default Select rows put the check on the right, next to Delete.
+pub(super) struct ModeList(Vec<ModeChoice>);
+
+impl SelectDelegate for ModeList {
+    type Item = ModeChoice;
+
+    fn items_count(&self, _: usize) -> usize {
+        self.0.len()
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.0.get(ix.row)
+    }
+
+    fn position<V: PartialEq>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SelectItem<Value = V>,
+    {
+        self.0.position(value)
+    }
+
+    fn render_item(
+        &self,
+        _: IndexPath,
+        item: &ModeChoice,
+        checked: bool,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let delete = item.owner.clone();
+        let mut row = h_flex()
+            .w_full()
             .min_w_0()
             .gap_1()
-            .child(HoverLabel(self.title.clone()))
             .child(
+                div()
+                    .size_4()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(checked.then(|| {
+                        div()
+                            .id("mode-check")
+                            .flex()
+                            .child(Icon::new(IconName::Check).xsmall())
+                            .test_support()
+                    })),
+            )
+            .child(HoverLabel(item.title.clone()));
+        if let Some(id) = item.value.1 {
+            row = row.child(
                 Button::new(("delete-preset", id as usize))
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::X).text_color(cx.theme().danger))
-                    .accessibility_label(format!("删除预设 {}", self.title))
+                    .accessibility_label(format!("删除预设 {}", item.title))
                     .tooltip("删除预设")
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -92,8 +135,9 @@ impl SelectItem for ModeChoice {
                             this.run(Operation::Presets(presets), false, window, cx);
                         });
                     }),
-            )
-            .into_any_element()
+            );
+        }
+        Some(row.into_any_element())
     }
 }
 
@@ -109,13 +153,10 @@ impl Settings {
         settings: &AppSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Entity<SelectState<Vec<ModeChoice>>>, Subscription) {
-        let mode = picker(
-            ModeChoice::items(settings, cx),
-            &ModeChoice::selection(settings),
-            window,
-            cx,
-        );
+    ) -> (Entity<SelectState<ModeList>>, Subscription) {
+        let items = ModeChoice::items(settings, cx);
+        let index = items.position(&ModeChoice::selection(settings));
+        let mode = cx.new(|cx| SelectState::new(items, index, window, cx).searchable(false));
         let subscription = cx.subscribe_in(&mode, window, |this, _, event, window, cx| {
             if let SelectEvent::Confirm(Some((mode, preset))) = event {
                 this.edits.screen.mode = Some(*mode);
