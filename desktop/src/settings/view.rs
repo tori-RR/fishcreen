@@ -428,9 +428,10 @@ impl Settings {
                         Button::new("cancel")
                             .secondary()
                             .label("取消")
+                            .tooltip("撤销所有屏幕尚未应用的修改")
                             .w(w)
                             .disabled(self.busy)
-                            .on_click(|_, window, _| window.remove_window()),
+                            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
                     )
                     .child(
                         Button::new("apply")

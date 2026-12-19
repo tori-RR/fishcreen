@@ -45,6 +45,70 @@ fn cancelling_theme_preview_restores_tray_preference(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     assert!(matches!(rx.try_recv(), Ok(Event::PreviewTheme(None))));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("apply").disabled(), Some(true));
+        assert!(window.find("cancel").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn cancel_restores_the_last_apply_across_screens_and_keeps_editing(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(1800.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("active", cx);
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), Some(reply)) = rx.try_recv().unwrap() else {
+        panic!("expected apply");
+    };
+    let mut applied = sample();
+    applied.settings = edits.merge(applied.settings);
+    reply.try_send(Ok((applied, false))).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("active", cx);
+        view.update(cx, |s, cx| s.switch_screen("sample-1", window, cx));
+        window.render_frame(cx);
+        window.click("screen-enabled", cx);
+        window.click("idle", cx);
+        window.press("ctrl-a", cx);
+        window.input("bad", cx);
+        window.click("cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let s = view.read(cx);
+        assert!(!s.dirty());
+        assert!(s.error.is_none() && s.feedback.is_none());
+        assert_eq!(s.draft().target_stable_id, "sample-1");
+        assert!(s.draft().for_screen("sample").show_active_window);
+        assert_eq!(window.find("screen-enabled").checked(), Some(false));
+        assert_eq!(window.find("idle").value(), Some("10"));
+        assert_eq!(window.find("apply").disabled(), Some(true));
+        window.click("add-preset", cx);
+        window.input("draft", cx);
+        window.click("cancel", cx);
+        assert!(window.find_all("preset-name").is_empty());
+        window.click("screen-enabled", cx);
+        assert!(view.read(cx).dirty());
+    })
+    .unwrap();
+    assert!(rx.is_empty());
 }
 
 #[test]
@@ -695,6 +759,18 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
     };
     assert!(cancelled.errors.is_closed());
     cx.update_window(handle.into(), |_, window, cx| {
+        window.click("preview-blackout", cx);
+        window.click("cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let Event::PreviewBlackout(discarded) = rx.try_recv().unwrap() else {
+        panic!("expected preview")
+    };
+    assert!(discarded.errors.is_closed());
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).dirty());
+        window.click("active", cx);
         window.click("preview-blackout", cx)
     })
     .unwrap();

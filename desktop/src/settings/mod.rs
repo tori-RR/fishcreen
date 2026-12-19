@@ -595,10 +595,17 @@ impl Settings {
                 subscriptions.push(cx.subscribe_in(
                     &input,
                     window,
-                    move |this, _, event, window, cx| match event {
+                    move |this, input, event, window, cx| match event {
                         InputEvent::Change => {
-                            this.numbers[spec.field as usize].pending = true;
-                            this.changed(cx);
+                            // set_value can queue Change after a reset. Compare the
+                            // current text, so restoring a value never creates an edit.
+                            let expected = spec.display(&Self::profile(&this.draft()));
+                            let pending = input.read(cx).value().as_ref() != expected;
+                            let number = &mut this.numbers[spec.field as usize];
+                            if pending || number.pending {
+                                number.pending = pending;
+                                this.changed(cx);
+                            }
                         }
                         InputEvent::Blur | InputEvent::PressEnter { .. } => {
                             this.commit_number(spec, window, cx);
@@ -1086,6 +1093,24 @@ impl Settings {
                 cx.notify();
             });
         }));
+        self.changed(cx);
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.blackout_preview = None;
+        self.window_pick = None;
+        self.preset_edit = None;
+        self.preset_saved = None;
+        if self.edits.theme.is_some() {
+            let _ = self.sender.try_send(Event::PreviewTheme(None));
+        }
+        // Use the latest acknowledged state, including Apply and preset-only saves.
+        // Discard pending text without validating it or submitting another operation.
+        self.refresh(self.snapshot.clone(), self.startup, true, window, cx);
+        window.focus(&self.focus, cx);
         self.changed(cx);
     }
 
