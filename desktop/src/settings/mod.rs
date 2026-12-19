@@ -979,9 +979,10 @@ impl Settings {
         if spec.ticks(&p) != value {
             spec.write(&mut p, value);
             match spec.field {
-                Field::SlatCount | Field::SlatClose | Field::SlatBrightness => {
-                    self.change_appearance(p, window, cx)
-                }
+                Field::SlatCount
+                | Field::SlatClose
+                | Field::SlatBrightness
+                | Field::SlatTargetBrightness => self.change_appearance(p, window, cx),
                 _ => self.custom(p, window, cx),
             }
         } else {
@@ -1018,6 +1019,7 @@ impl Settings {
             Field::SlatCount,
             Field::SlatClose,
             Field::SlatBrightness,
+            Field::SlatTargetBrightness,
             Field::Uncover,
         ] {
             if !self.commit_number(&FIELDS[field as usize], window, cx) {

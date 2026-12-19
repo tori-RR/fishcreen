@@ -586,6 +586,58 @@ fn process_picker_adds_once_and_keeps_the_list_when_disabled(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn slat_brightness_controls_follow_the_edited_endpoint(cx: &mut TestAppContext) {
+    use super::{
+        Field::{SlatBrightness, SlatTargetBrightness},
+        SliderValue, FIELDS,
+    };
+    cx.update(gpui_kit::init);
+    let (sender, _rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(420.), px(2400.)), |window, cx| {
+        let mut initial = sample();
+        initial.settings.mode = Mode::Custom;
+        initial.settings.custom_profile.blackout_style = super::BlackoutStyle::Blinds;
+        let content = cx.new(|cx| Settings::new(initial, false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    for (edited, value, start, target) in [
+        (SlatBrightness, 80, 80, 0),
+        (SlatTargetBrightness, 20, 80, 20),
+        (SlatBrightness, 15, 15, 15),
+        (SlatTargetBrightness, 65, 65, 65),
+        (SlatTargetBrightness, 0, 65, 0),
+    ] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |s, cx| {
+                s.change_number(&FIELDS[edited as usize], value, window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, _, cx| {
+            let settings = view.read(cx);
+            let p = settings.draft().get_effective_profile();
+            assert_eq!(
+                (p.slat_brightness, p.slat_target_brightness),
+                (start, target)
+            );
+            for (field, expected) in [(SlatBrightness, start), (SlatTargetBrightness, target)] {
+                let n = &settings.numbers[field as usize];
+                assert_eq!(
+                    n.slider.read(cx).value(),
+                    SliderValue::Single(expected as f32)
+                );
+                assert_eq!(n.input.read(cx).value().as_ref(), expected.to_string());
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (sender, rx) = async_channel::unbounded();
@@ -607,6 +659,9 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
         window.click("slat-brightness", cx);
         window.press("ctrl-a", cx);
         window.input("48", cx);
+        window.click("slat-target-brightness", cx);
+        window.press("ctrl-a", cx);
+        window.input("20", cx);
         window.click("preview-blackout", cx);
     })
     .unwrap();
@@ -617,6 +672,7 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
     assert_eq!(request.targets, ["sample"]);
     assert!(request.profile.slat_perspective);
     assert_eq!(request.profile.slat_brightness, 48);
+    assert_eq!(request.profile.slat_target_brightness, 20);
     assert!(!request.errors.is_closed());
     cx.update_window(handle.into(), |_, window, cx| {
         let settings = view.read(cx);
@@ -770,7 +826,11 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
                 .get_effective_profile()
                 .slat_perspective
         );
-        for (id, value) in [("slat-close", "5.7"), ("slat-brightness", "62")] {
+        for (id, value) in [
+            ("slat-close", "5.7"),
+            ("slat-brightness", "62"),
+            ("slat-target-brightness", "20"),
+        ] {
             assert!(window.find(id).visible(), "{id} outside the window");
             window.click(id, cx);
             window.press("ctrl-a", cx);
@@ -809,6 +869,7 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(window.find("slat-count").value(), Some("47"));
         assert_eq!(window.find("slat-brightness").value(), Some("62"));
+        assert_eq!(window.find("slat-target-brightness").value(), Some("20"));
         assert_eq!(window.find("slat-close").value(), Some("5.7"));
         assert_eq!(view.read(cx).draft().mode, Mode::Daily);
         window.click("mode", cx);
@@ -843,6 +904,7 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
     assert_eq!(profile.blackout_style, BlackoutStyle::Blinds);
     assert!(profile.slat_perspective);
     assert_eq!(profile.slat_brightness, 62);
+    assert_eq!(profile.slat_target_brightness, 20);
     assert_eq!(profile.slat_close_milliseconds, 5700);
     reply.try_send(Ok((applied, false))).unwrap();
     cx.run_until_parked();

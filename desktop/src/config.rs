@@ -65,6 +65,7 @@ pub struct Profile {
     pub slat_count: u32,
     pub slat_perspective: bool,
     pub slat_brightness: u32,
+    pub slat_target_brightness: u32,
     pub slat_close_milliseconds: u32,
     pub brightness_fade_frames: u32,
     pub brightness_fade_exponent: f64,
@@ -87,6 +88,7 @@ impl Default for Profile {
             slat_count: 16,
             slat_perspective: false,
             slat_brightness: 0,
+            slat_target_brightness: 0,
             slat_close_milliseconds: 3000,
             brightness_fade_frames: 30,
             brightness_fade_exponent: 2.4,
@@ -101,6 +103,7 @@ pub struct BlackoutAppearance {
     slat_count: u32,
     slat_perspective: bool,
     slat_brightness: u32,
+    slat_target_brightness: u32,
     slat_close_milliseconds: u32,
 }
 
@@ -147,6 +150,7 @@ impl Profile {
             slat_count: self.slat_count,
             slat_perspective: self.slat_perspective,
             slat_brightness: self.slat_brightness,
+            slat_target_brightness: self.slat_target_brightness,
             slat_close_milliseconds: self.slat_close_milliseconds,
         }
     }
@@ -156,6 +160,7 @@ impl Profile {
         self.slat_count = appearance.slat_count;
         self.slat_perspective = appearance.slat_perspective;
         self.slat_brightness = appearance.slat_brightness;
+        self.slat_target_brightness = appearance.slat_target_brightness;
         self.slat_close_milliseconds = appearance.slat_close_milliseconds;
         self
     }
@@ -180,6 +185,7 @@ impl Profile {
             self.blackout_style = BlackoutStyle::Blinds;
         }
         self.slat_brightness = self.slat_brightness.min(100);
+        self.slat_target_brightness = self.slat_target_brightness.min(self.slat_brightness);
         self.slat_close_milliseconds = self
             .slat_close_milliseconds
             .clamp(MIN_CLOSE_MS, MAX_CLOSE_MS);
@@ -976,10 +982,20 @@ mod tests {
                 (perspective, brightness)
             );
             assert_eq!((p.slat_count, p.slat_close_milliseconds), (30, 3000));
+            assert_eq!(p.slat_target_brightness, 0);
             p.slat_brightness = 37;
             p.slat_close_milliseconds = 6400;
             assert_eq!(json_round_trip(&settings), settings);
         }
+    }
+
+    #[test]
+    fn slat_range_defaults_to_black_and_clamps_invalid_saved_targets() {
+        let mut p: Profile = serde_json::from_str(r#"{"slatBrightness":15}"#).unwrap();
+        assert_eq!(p.slat_target_brightness, 0);
+        p.slat_target_brightness = 110;
+        p.normalize();
+        assert_eq!((p.slat_brightness, p.slat_target_brightness), (15, 15));
     }
 
     #[test]
@@ -1069,6 +1085,7 @@ mod tests {
             slat_perspective: true,
             slat_count: 29,
             slat_brightness: 65,
+            slat_target_brightness: 20,
             slat_close_milliseconds: 4200,
             ..Profile::daily()
         };

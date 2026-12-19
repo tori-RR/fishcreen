@@ -11,12 +11,12 @@ pub(crate) struct Finish {
     pub pixels: Vec<u32>,
 }
 
-fn palette(progress: f64, brightness: u32) -> [u32; 256] {
-    // Late dusk: retain contrast as the first blades turn, then extinguish
-    // the highlights as well as the shadows before switching to solid black.
+fn palette(progress: f64, brightness: u32, target_brightness: u32) -> [u32; 256] {
+    // Keep the original late dimming curve within the chosen texture range.
     let t = ((progress - 0.32) / 0.68).clamp(0., 1.);
-    let light =
-        (f64::from(brightness) / 100.) * (1. - 0.18 * progress) * (1. - t * t * (3. - 2. * t));
+    let remaining = (1. - 0.18 * progress) * (1. - t * t * (3. - 2. * t));
+    let target = f64::from(target_brightness) / 100.;
+    let light = target + (f64::from(brightness) / 100. - target) * remaining;
     std::array::from_fn(|i| {
         let v = i as f64 * light;
         let r = v.round() as u32;
@@ -33,7 +33,7 @@ impl Finish {
         let stride = self.stride();
         self.pixels.resize(stride * height as usize, 0);
         self.pixels.fill(0);
-        let colors = palette(frame.progress(), frame.brightness);
+        let colors = palette(frame.progress(), frame.brightness, frame.target_brightness);
         let sunlight: [i32; SAMPLES] = std::array::from_fn(|x| {
             let u = x as f64 / stride as f64;
             (22. * u - 44. * (u - 0.56).powi(2)) as i32
@@ -156,10 +156,25 @@ mod tests {
     }
 
     #[test]
-    fn global_light_falls_to_black_and_tiny_surfaces_clip_the_last_blade() {
-        let mut previous = palette(0., 100);
+    fn texture_dimming_stops_at_the_target_and_allows_a_constant_level() {
+        let mut previous = palette(0., 80, 20);
+        assert_eq!(previous, palette(0., 80, 0));
+        let target = palette(0., 20, 0);
         for step in 1..=255 {
-            let current = palette(step as f64 / 255., 100);
+            let progress = f64::from(step) / 255.;
+            let current = palette(progress, 80, 20);
+            assert!(current.iter().zip(previous).all(|(&new, old)| new <= old));
+            assert_eq!(palette(progress, 20, 20), target);
+            previous = current;
+        }
+        assert_eq!(previous, target);
+    }
+
+    #[test]
+    fn global_light_falls_to_black_and_tiny_surfaces_clip_the_last_blade() {
+        let mut previous = palette(0., 100, 0);
+        for step in 1..=255 {
+            let current = palette(step as f64 / 255., 100, 0);
             assert!(previous.iter().zip(current).all(|(&a, b)| a >= b));
             previous = current;
         }

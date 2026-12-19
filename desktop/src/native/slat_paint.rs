@@ -30,7 +30,7 @@ pub(super) fn clear() -> bool {
 
 pub(super) fn prepare(blinds: Option<BlindFrame>, width: i32, height: i32) -> bool {
     let Some(frame) = blinds.filter(|f| f.vintage()) else {
-        // Repaint with the class's black brush on reaching full closure.
+        // Restore the black brush when leaving the textured overlay.
         return clear();
     };
     SURFACE.with_borrow_mut(|slot| {

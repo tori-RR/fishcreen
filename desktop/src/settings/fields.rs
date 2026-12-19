@@ -17,6 +17,7 @@ pub(super) enum Field {
     SlatCount,
     SlatClose,
     SlatBrightness,
+    SlatTargetBrightness,
 }
 
 pub(super) struct Spec {
@@ -29,7 +30,7 @@ pub(super) struct Spec {
 }
 
 use Field::*;
-pub(super) const FIELDS: [Spec; 12] = [
+pub(super) const FIELDS: [Spec; 13] = [
     Spec {
         field: Leave,
         id: "leave",
@@ -126,6 +127,14 @@ pub(super) const FIELDS: [Spec; 12] = [
         max: 100,
         unit: "%",
     },
+    Spec {
+        field: SlatTargetBrightness,
+        id: "slat-target-brightness",
+        label: "目标亮度",
+        min: 0,
+        max: 100,
+        unit: "%",
+    },
 ];
 
 impl Spec {
@@ -133,7 +142,9 @@ impl Spec {
         match self.field {
             Idle | Uncover => blackout,
             BlackoutLeaveDelay => blackout && p.blackout_on_leave,
-            SlatCount | SlatClose | SlatBrightness => blackout && p.blackout_style.has_slats(),
+            SlatCount | SlatClose | SlatBrightness | SlatTargetBrightness => {
+                blackout && p.blackout_style.has_slats()
+            }
             _ if !hardware_dimming => false,
             Fade => p.brightness_fade_enabled,
             FadeFrames | Exponent => {
@@ -146,7 +157,7 @@ impl Spec {
     fn tenths(&self) -> bool {
         !matches!(
             self.field,
-            Idle | FadeFrames | RestoreFrames | SlatCount | SlatBrightness
+            Idle | FadeFrames | RestoreFrames | SlatCount | SlatBrightness | SlatTargetBrightness
         )
     }
     pub fn parse(&self, text: &str) -> Result<u32, String> {
@@ -181,6 +192,7 @@ impl Spec {
             SlatCount => p.slat_count,
             SlatClose => (p.slat_close_milliseconds + 50) / 100,
             SlatBrightness => p.slat_brightness,
+            SlatTargetBrightness => p.slat_target_brightness,
         }
     }
     pub fn write(&self, p: &mut Profile, value: u32) {
@@ -197,7 +209,14 @@ impl Spec {
             Uncover => p.blackout_recovery_milliseconds = value * 100,
             SlatCount => p.slat_count = value,
             SlatClose => p.slat_close_milliseconds = value * 100,
-            SlatBrightness => p.slat_brightness = value,
+            SlatBrightness => {
+                p.slat_brightness = value;
+                p.slat_target_brightness = p.slat_target_brightness.min(value);
+            }
+            SlatTargetBrightness => {
+                p.slat_target_brightness = value;
+                p.slat_brightness = p.slat_brightness.max(value);
+            }
         }
     }
 }

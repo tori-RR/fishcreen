@@ -1685,7 +1685,7 @@ mod tests {
 
     #[test]
     fn vintage_overlay_paints_a_dark_lip_and_returns_to_black_offscreen() {
-        use crate::config::BlackoutStyle::VintageBlinds;
+        use crate::config::{BlackoutStyle, Profile};
         use windows_sys::Win32::{
             Graphics::Gdi::{GetDC, GetPixel, ReleaseDC},
             UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN},
@@ -1699,11 +1699,19 @@ mod tests {
         };
         let overlay = Overlay::new().unwrap();
         let window = test_overlay_window(&overlay);
-        let paint = |progress| {
+        let paint = |progress: u8, target| {
+            let profile = Profile {
+                blackout_style: BlackoutStyle::Blinds,
+                slat_count: 10,
+                slat_perspective: true,
+                slat_brightness: 100,
+                slat_target_brightness: target,
+                ..Profile::daily()
+            };
             overlay
                 .cover(
                     bounds.clone(),
-                    OverlayFrame::new(VintageBlinds, progress, 10),
+                    OverlayFrame::from_profile(&profile, f64::from(progress) / 255.),
                     WindowPolicy::default(),
                 )
                 .unwrap();
@@ -1714,12 +1722,15 @@ mod tests {
                 colors
             }
         };
-        let colors = paint(155);
+        let colors = paint(155, 0);
         assert!(!colors.contains(&u32::MAX), "{colors:?}");
         let [top, lip, line, shadow, below] = colors.map(|c| c & 255);
         assert!(top > lip && lip > line && shadow < below, "{colors:?}");
-        assert_eq!(paint(255), [0; 5]);
-        assert_eq!(paint(155), colors);
+        let held = paint(255, 20);
+        let [top, _, line, _, _] = held.map(|c| c & 255);
+        assert!(top <= 51 && top > line && line > 0, "{held:?}");
+        assert_eq!(paint(255, 0), [0; 5]);
+        assert_eq!(paint(155, 0), colors);
         overlay.hide().unwrap();
     }
 

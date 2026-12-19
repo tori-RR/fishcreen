@@ -787,6 +787,7 @@ impl Settings {
                     rows.push(number(Field::SlatCount));
                     rows.push(number(Field::SlatClose));
                     rows.push(number(Field::SlatBrightness));
+                    rows.push(number(Field::SlatTargetBrightness));
                 }
                 rows.extend([
                     toggle(

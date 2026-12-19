@@ -23,16 +23,22 @@ pub struct OverlayFrame {
 
 impl OverlayFrame {
     pub fn from_profile(profile: &Profile, opacity: f64) -> Self {
-        // Geometry needs finer steps than the 8-bit alpha channel for long
-        // transitions. Both endpoints use the normal rectangular overlay.
-        if profile.blackout_style.has_slats() && opacity > 0.0 && opacity < 1.0 {
+        // Fully closed slats can use the solid black overlay only at 0% target.
+        // Keep the overlay opaque even when the texture stays lit.
+        let brightness = profile.slat_brightness.min(100);
+        let target_brightness = profile.slat_target_brightness.min(brightness);
+        if profile.blackout_style.has_slats()
+            && opacity > 0.0
+            && (opacity < 1.0 || target_brightness > 0)
+        {
             Self {
                 alpha: 255,
                 blinds: Some(BlindFrame {
                     progress: (opacity * f64::from(u16::MAX)).round() as u16,
                     count: profile.slat_count.clamp(MIN_SLATS, MAX_SLATS),
                     perspective: profile.slat_perspective,
-                    brightness: profile.slat_brightness.min(100),
+                    brightness,
+                    target_brightness,
                 }),
             }
         } else {
@@ -61,6 +67,7 @@ pub struct BlindFrame {
     count: u32,
     perspective: bool,
     brightness: u32,
+    target_brightness: u32,
 }
 
 pub struct Slat {
@@ -225,6 +232,7 @@ mod tests {
             count: 16,
             perspective: false,
             brightness: 0,
+            target_brightness: 0,
         }
         .slats(1440, height)
         .map(|s| (s.top, s.bottom))
@@ -369,6 +377,7 @@ mod tests {
                     count: 16,
                     perspective: false,
                     brightness: 0,
+                    target_brightness: 0,
                 })
             }
         );
