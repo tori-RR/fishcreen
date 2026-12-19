@@ -312,7 +312,28 @@ impl Settings {
                         .flex_shrink_0()
                         .gap_2()
                         .when_some(draft.selected_preset.filter(|_| !naming), |e, id| {
-                            e.child(
+                            let button = if self.edits.preset_profiles.contains_key(&id)
+                                || self.numbers.iter().any(|n| n.pending)
+                            {
+                                Button::new("update-preset")
+                                    .icon(gpui_kit::assets::IconName::Save)
+                                    .accessibility_label("保存预设修改")
+                                    .tooltip("保存到当前预设，所有使用它的屏幕都会更新")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.update_preset(id, window, cx)
+                                    }))
+                            } else if self
+                                .preset_saved
+                                .as_ref()
+                                .is_some_and(|(saved, _)| *saved == id)
+                            {
+                                Button::new("preset-saved")
+                                    .icon(gpui_kit::assets::IconName::SaveCheck)
+                                    .accessibility_label("预设已保存")
+                                    .tooltip("预设已保存")
+                                    .disabled(true)
+                            } else {
                                 Button::new("rename-preset")
                                     .icon(gpui_kit::assets::IconName::PencilLine)
                                     .accessibility_label("重命名预设")
@@ -320,8 +341,9 @@ impl Settings {
                                     .disabled(self.busy)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.edit_preset(PresetEdit::Rename(id), window, cx)
-                                    })),
-                            )
+                                    }))
+                            };
+                            e.child(button)
                         })
                         .child(div().w(width).child(field))
                         .child(action.disabled(self.busy)),
@@ -665,7 +687,7 @@ impl Settings {
                                 |this, v, window, cx| {
                                     let mut profile = Self::profile(&this.draft());
                                     profile.brightness_fade_enabled = v;
-                                    this.custom(profile, window, cx);
+                                    this.edit_profile(profile, window, cx);
                                 },
                             ),
                             div().py_2().child(advanced),
@@ -708,7 +730,7 @@ impl Settings {
                             }
                             let mut profile = Self::profile(&this.draft());
                             profile.blackout_on_leave = enabled;
-                            this.custom(profile, window, cx);
+                            this.edit_profile(profile, window, cx);
                         },
                     ),
                 ];

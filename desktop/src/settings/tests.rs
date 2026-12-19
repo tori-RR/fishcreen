@@ -1016,6 +1016,161 @@ fn saving_daily_as_a_named_preset_snapshots_the_style(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn named_profile_edits_keep_the_selection_and_confirm_only_after_save(cx: &mut TestAppContext) {
+    use super::{BlackoutStyle, Preset, Profile};
+    use std::time::Duration;
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut saved = sample();
+    saved.settings.presets.push(Preset {
+        id: 7,
+        name: "Cus".into(),
+        mode: Mode::Daily,
+        profile: Profile::daily(),
+    });
+    saved.settings.select_mode(Mode::Daily, Some(7));
+    let original = saved.settings.custom_profile.clone();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(1900.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(saved.clone(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let pencil = window.find("rename-preset").bounds();
+        window.click("fade-enabled", cx);
+        assert_eq!(window.find("update-preset").bounds(), pencil);
+        window.click("fade-enabled", cx);
+        assert_eq!(window.find("rename-preset").bounds(), pencil);
+        assert!(!view.read(cx).dirty());
+        window.click("blackout-style", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("leave", cx);
+        window.press("ctrl-a", cx);
+        window.input("2.5", cx);
+        window.click("update-preset", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Presets(items), Some(reply)) = rx.try_recv().unwrap() else {
+        panic!("expected preset save")
+    };
+    assert_eq!(items[0].id, 7);
+    assert_eq!(items[0].name, "Cus");
+    assert_eq!(items[0].profile.blackout_style, BlackoutStyle::Blinds);
+    assert_eq!(items[0].profile.leave_delay_milliseconds, 2500);
+    reply.try_send(Err("写入失败".into())).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find_all("preset-saved").is_empty());
+        assert_eq!(view.read(cx).draft().selected_preset, Some(7));
+        window.click("update-preset", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Presets(retry), Some(reply)) = rx.try_recv().unwrap() else {
+        panic!("expected retry")
+    };
+    assert_eq!(retry, items);
+    saved.settings.replace_presets(retry);
+    reply.try_send(Ok((saved.clone(), false))).unwrap();
+    cx.run_until_parked();
+    for (ms, button) in [
+        (0, "preset-saved"),
+        (999, "preset-saved"),
+        (1, "rename-preset"),
+    ] {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(button).visible());
+            let s = view.read(cx);
+            assert!(!s.dirty());
+            assert_eq!(s.draft().selected_preset, Some(7));
+            assert_eq!(s.draft().custom_profile, original);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn preset_button_saves_one_shared_profile_and_footer_applies_remaining_edits(
+    cx: &mut TestAppContext,
+) {
+    use super::{Preset, Profile};
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut saved = sample();
+    for (target, id) in [("sample-2", 2), ("sample", 1)] {
+        saved.settings.presets.push(Preset {
+            id,
+            name: format!("Cus {id}"),
+            mode: Mode::Movie,
+            profile: Profile::movie(),
+        });
+        saved.settings.select_screen(target);
+        saved.settings.select_mode(Mode::Movie, Some(id));
+    }
+    saved.settings.select_screen("sample-1");
+    saved.settings.select_mode(Mode::Movie, Some(1));
+    saved.settings.select_screen("sample");
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(1600.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(saved.clone(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("fade-enabled", cx);
+        view.update(cx, |s, cx| s.switch_screen("sample-2", window, cx));
+        window.render_frame(cx);
+        window.click("fade-enabled", cx);
+        view.update(cx, |s, cx| s.switch_screen("sample", window, cx));
+        window.render_frame(cx);
+        window.click("update-preset", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Presets(items), Some(reply)) = rx.try_recv().unwrap() else {
+        panic!("expected single preset save")
+    };
+    saved.settings.replace_presets(items);
+    for target in ["sample", "sample-1", "sample-2"] {
+        assert_eq!(
+            saved
+                .settings
+                .for_screen(target)
+                .get_effective_profile()
+                .brightness_fade_enabled,
+            target == "sample-2"
+        );
+    }
+    reply.try_send(Ok((saved.clone(), false))).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |s, cx| s.switch_screen("sample-2", window, cx));
+        window.render_frame(cx);
+        assert!(window.find("update-preset").visible());
+        window.click("apply", cx);
+    })
+    .unwrap();
+    let Event::Run(Operation::Apply(edits), _) = rx.try_recv().unwrap() else {
+        panic!("expected apply")
+    };
+    let applied = edits.merge(saved.settings);
+    assert_eq!(applied.selected_preset, Some(2));
+    assert!(!applied.get_effective_profile().brightness_fade_enabled);
+}
+
+#[gpui_kit::test]
 fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (sender, rx) = async_channel::unbounded();
@@ -1131,9 +1286,24 @@ fn preset_actions_save_only_the_library_and_do_not_select_the_clicked_row(cx: &m
         window.press("escape", cx);
         window.click("fade-enabled", cx);
         let draft = view.read(cx).draft();
-        assert_eq!(draft.selected_preset, None);
-        assert!(!draft.presets[0].profile.brightness_fade_enabled);
+        assert_eq!(draft.selected_preset, Some(2));
+        assert!(draft.get_effective_profile().brightness_fade_enabled);
+        assert!(
+            !view.read(cx).snapshot.settings.presets[0]
+                .profile
+                .brightness_fade_enabled
+        );
         window.render_frame(cx);
+        assert!(window.find("update-preset").visible());
+        window.click("mode", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(view.read(cx).draft().selected_preset, None);
+        assert!(!view.read(cx).draft().custom_profile.brightness_fade_enabled);
         window.click("mode", cx);
         window.press("down", cx);
         window.press("enter", cx);

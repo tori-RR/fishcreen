@@ -189,6 +189,8 @@ pub struct Edits {
     selected: String,
     screen: ScreenEdits,
     others: std::collections::BTreeMap<String, ScreenEdits>,
+    // A named preset is shared, including its draft across screen switches.
+    preset_profiles: std::collections::BTreeMap<u64, Profile>,
     theme: Option<ThemeMode>,
     pub startup: Option<bool>,
 }
@@ -265,6 +267,11 @@ impl Edits {
             base.select_screen(&self.selected);
         }
         self.screen.apply(&mut base);
+        for preset in &mut base.presets {
+            if let Some(profile) = self.preset_profiles.get(&preset.id) {
+                preset.profile.clone_from(profile);
+            }
+        }
         if let Some(theme) = self.theme {
             base.theme_mode = theme;
         }
@@ -437,6 +444,7 @@ struct Settings {
     advanced: bool,
     mode: Entity<SelectState<presets::ModeList>>,
     preset_edit: Option<PresetEdit>,
+    preset_saved: Option<(u64, Task<()>)>,
     preset_name: Entity<InputState>,
     blackout_style: Picker<BlackoutStyle>,
     blackout_preview: Option<Task<()>>,
@@ -619,6 +627,7 @@ impl Settings {
             advanced: false,
             mode,
             preset_edit: None,
+            preset_saved: None,
             preset_name,
             blackout_style,
             blackout_preview: None,
@@ -777,6 +786,7 @@ impl Settings {
     fn dirty(&self) -> bool {
         self.edits.screen != ScreenEdits::default()
             || !self.edits.others.is_empty()
+            || !self.edits.preset_profiles.is_empty()
             || self.edits.theme.is_some()
             || self.edits.startup.is_some()
             || self.numbers.iter().any(|n| n.pending)
@@ -823,6 +833,12 @@ impl Settings {
         let targets_changed =
             !same_inventory || !self.snapshot.settings.targets().eq(next.settings.targets());
         if presets_changed {
+            self.edits.preset_profiles.retain(|id, profile| {
+                next.settings
+                    .presets
+                    .iter()
+                    .any(|p| p.id == *id && p.profile != *profile)
+            });
             for edits in
                 std::iter::once(&mut self.edits.screen).chain(self.edits.others.values_mut())
             {
@@ -880,6 +896,7 @@ impl Settings {
         }
         self.blackout_preview = None;
         self.window_pick = None;
+        self.preset_saved = None;
         let previous = std::mem::replace(&mut self.edits.selected, id.to_owned());
         let edits = std::mem::take(&mut self.edits.screen);
         if edits != ScreenEdits::default() {
@@ -953,13 +970,24 @@ impl Settings {
             self.edits.screen.builtin_appearance = Some(profile.appearance());
             self.sync(window, cx);
         } else {
-            self.custom(profile, window, cx);
+            self.edit_profile(profile, window, cx);
         }
     }
-    fn custom(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
-        self.edits.screen.mode = Some(Mode::Custom);
-        self.edits.screen.selected_preset = None;
-        self.edits.screen.profile = Some(profile);
+    fn edit_profile(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.draft().selected_preset {
+            self.preset_saved = None;
+            if let Some(saved) = self.snapshot.settings.presets.iter().find(|p| p.id == id) {
+                if saved.profile == profile {
+                    self.edits.preset_profiles.remove(&id);
+                } else {
+                    self.edits.preset_profiles.insert(id, profile);
+                }
+            }
+        } else {
+            self.edits.screen.mode = Some(Mode::Custom);
+            self.edits.screen.selected_preset = None;
+            self.edits.screen.profile = Some(profile);
+        }
         self.sync(window, cx);
     }
     fn change_number(
@@ -983,7 +1011,7 @@ impl Settings {
                 | Field::SlatClose
                 | Field::SlatBrightness
                 | Field::SlatTargetBrightness => self.change_appearance(p, window, cx),
-                _ => self.custom(p, window, cx),
+                _ => self.edit_profile(p, window, cx),
             }
         } else {
             self.sync(window, cx);
@@ -1103,8 +1131,22 @@ impl Settings {
         }
         let reset = matches!(op, Operation::Apply(_));
         let library = matches!(op, Operation::Presets(_));
+        let updated = self.draft().selected_preset.filter(|id| {
+            let Some(profile) = self.edits.preset_profiles.get(id) else {
+                return false;
+            };
+            match &op {
+                Operation::Apply(_) => true,
+                Operation::Presets(items) => {
+                    items.iter().any(|p| p.id == *id && p.profile == *profile)
+                }
+                _ => false,
+            }
+        });
         let message = match &op {
-            Operation::Presets(_) if self.preset_edit.is_none() => "预设已删除",
+            Operation::Presets(_) if self.preset_edit.is_none() && updated.is_none() => {
+                "预设已删除"
+            }
             Operation::Presets(_) => "预设已保存",
             Operation::Restore => "已请求恢复屏幕",
             Operation::Confirm { .. } => "已恢复原屏幕亮度",
@@ -1130,12 +1172,19 @@ impl Settings {
                         if library {
                             if let Some(PresetEdit::Create) = this.preset_edit.take() {
                                 if let Some(preset) = snapshot.settings.presets.last() {
+                                    // Save as a new preset without overwriting its source.
+                                    if let Some(id) = this.draft().selected_preset {
+                                        this.edits.preset_profiles.remove(&id);
+                                    }
                                     this.edits.screen.mode = Some(preset.mode);
                                     this.edits.screen.selected_preset = Some(preset.id);
                                 }
                             }
                         }
                         this.refresh(snapshot, startup, reset, window, cx);
+                        if let Some(id) = updated {
+                            this.confirm_preset_save(id, cx);
+                        }
                         this.show_feedback(message, cx);
                         if close {
                             window.remove_window();

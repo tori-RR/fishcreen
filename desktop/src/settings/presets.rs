@@ -181,6 +181,17 @@ impl Settings {
             if let SelectEvent::Confirm(Some((mode, preset))) = event {
                 // Switch from the current draft, including any unsaved style edits.
                 let mut draft = this.draft();
+                // Drop an abandoned edit only if no other screen still uses it.
+                if let Some(id) = draft.selected_preset.filter(|id| {
+                    Some(*id) != *preset
+                        && !draft
+                            .other_screens
+                            .iter()
+                            .any(|s| s.selected_preset == Some(*id))
+                }) {
+                    this.edits.preset_profiles.remove(&id);
+                }
+                this.preset_saved = None;
                 draft.select_mode(*mode, *preset);
                 this.edits.screen.mode = Some(draft.mode);
                 this.edits.screen.selected_preset = draft.selected_preset;
@@ -192,6 +203,35 @@ impl Settings {
             }
         });
         (mode, subscription)
+    }
+
+    pub(super) fn update_preset(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.draft().selected_preset != Some(id)
+            || !self.validate_numbers(window, cx)
+        {
+            return;
+        }
+        let Some(profile) = self.edits.preset_profiles.get(&id) else {
+            return;
+        };
+        let mut presets = self.snapshot.settings.presets.clone();
+        let Some(preset) = presets.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        preset.profile.clone_from(profile);
+        self.run(Operation::Presets(presets), false, window, cx);
+    }
+
+    pub(super) fn confirm_preset_save(&mut self, id: u64, cx: &mut Context<Self>) {
+        let expire = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.preset_saved = None;
+                cx.notify();
+            });
+        });
+        self.preset_saved = Some((id, expire));
     }
 
     pub(super) fn edit_preset(
