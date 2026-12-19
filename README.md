@@ -1,7 +1,7 @@
 <div align="center">
   <h1><img src="assets/readme-header.svg" width="256" height="140" alt="Fishcreen" /></h1>
   <p>
-    <a href="https://github.com/tori-RR/fishcreen/releases/latest/download/fishcreen.zip" title="下载最新版 fishcreen（ZIP）"><code>v2.0.0</code></a><br />
+    <a href="https://github.com/tori-RR/fishcreen/releases/latest/download/fishcreen.zip" title="下载最新版 fishcreen（ZIP）"><code>v2.0.1</code></a><br />
     轻量的 Windows 多屏幕屏保工具，鼠标离开副屏时自动调低亮度，可自定义亮度和屏保策略
   </p>
 </div>
