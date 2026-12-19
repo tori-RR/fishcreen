@@ -14,7 +14,10 @@ use engine::Engine;
 use gpui_kit::QuitMode;
 
 // The default GPUI Kit bundle contains the component icons only.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Crosshair, Cpu, PencilLine, Check, X]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [Crosshair, Cpu, PencilLine, Save, SaveCheck, Check, X]
+);
 struct AppAssets;
 impl gpui_kit::AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
@@ -156,6 +159,21 @@ mod command_tests {
         for icon in [IconName::Crosshair, IconName::RotateCw, IconName::Cpu] {
             let data = AppAssets.load(&icon.path()).unwrap().unwrap();
             assert!(!data.is_empty());
+        }
+    }
+
+    #[test]
+    fn preset_button_icons_are_in_the_application_bundle() {
+        use gpui_kit::{assets::IconName, AssetSource};
+        for icon in [IconName::PencilLine, IconName::Save, IconName::SaveCheck] {
+            let path = icon.path();
+            assert!(
+                super::AppAssets
+                    .load(&path)
+                    .unwrap()
+                    .is_some_and(|svg| !svg.is_empty()),
+                "{path}"
+            );
         }
     }
 
