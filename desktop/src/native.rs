@@ -1859,6 +1859,52 @@ mod tests {
     }
 
     #[test]
+    fn listed_widget_blends_over_listed_content_without_opening_the_desktop() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP;
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 480,
+        };
+        let area = Rect {
+            left: 100,
+            top: 100,
+            right: 388,
+            bottom: 248,
+        };
+        let browser = HiddenWindow::new();
+        let blocker = HiddenWindow::new();
+        for style in [WS_EX_NOREDIRECTIONBITMAP, WS_EX_LAYERED] {
+            let widget = HiddenWindow::with_style(style);
+            for (show_widget, show_browser, blocked) in [
+                (true, true, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+            ] {
+                let mut plan = surfaces::Plan::default();
+                plan.visit(widget.0, &bounds, area.clone(), show_widget);
+                if blocked {
+                    plan.visit(blocker.0, &bounds, area.clone(), false);
+                }
+                plan.visit(browser.0, &bounds, bounds.clone(), show_browser);
+                let region = overlay_region(&bounds, None, &plan.layers).unwrap();
+                // The desktop stays covered even at a transparent corner.
+                assert_ne!(unsafe { PtInRegion(region.0, 101, 101) }, 0);
+                let mut expected = Vec::new();
+                if show_widget {
+                    expected.push(widget.0);
+                    if show_browser && !blocked {
+                        expected.push(browser.0);
+                    }
+                }
+                assert_eq!(plan.sources_at(101, 101), expected);
+            }
+        }
+    }
+
+    #[test]
     fn transparent_hud_does_not_punch_a_hole_or_block_a_listed_widget() {
         use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP;
         let hud = HiddenWindow::with_style(WS_EX_LAYERED | WS_EX_TRANSPARENT);

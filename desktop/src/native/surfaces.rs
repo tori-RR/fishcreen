@@ -17,24 +17,37 @@ use windows_sys::Win32::{
 pub(super) struct Plan {
     pub layers: Vec<WindowLayer>,
     pub tiles: Vec<Tile>,
-    passthrough: Vec<Rect>,
+    blend_over: Vec<Rect>,
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub fn sources_at(&self, x: i32, y: i32) -> Vec<HWND> {
+        self.tiles
+            .iter()
+            .filter(|tile| tile.dest.contains(x, y))
+            .map(|tile| tile.window)
+            .collect()
+    }
+
     // Visit front to back. A click-through HUD may span the whole desktop.
     // It must neither hide lower widgets nor leak through their openings.
     pub fn visit(&mut self, window: HWND, bounds: &Rect, rect: Rect, reveal: bool) {
         let ex = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
         let layered = ex & WS_EX_LAYERED != 0;
         let direct = ex & WS_EX_NOREDIRECTIONBITMAP != 0;
-        let passthrough = (layered || direct) && ex & WS_EX_TRANSPARENT != 0;
-        let composite = reveal
+        let click_through = (layered || direct) && ex & WS_EX_TRANSPARENT != 0;
+        let widget = reveal
             && (layered
-                || passthrough
                 || (direct
-                    && unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32 & WS_POPUP != 0)
+                    && unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32 & WS_POPUP != 0));
+        // A listed widget can have transparent margins even when it accepts
+        // clicks. Keep the curtain intact and blend listed content behind it.
+        let blend = click_through || widget;
+        let composite = reveal
+            && (blend
                 || self
-                    .passthrough
+                    .blend_over
                     .iter()
                     .any(|r| intersection_in_overlay(r, &rect).is_some()));
         if composite {
@@ -43,10 +56,11 @@ impl Plan {
                 self.add_tiles(window, bounds, &rect, source);
             }
         }
-        if passthrough {
-            self.passthrough.push(rect);
+        if blend {
+            self.blend_over.push(rect);
         } else {
-            // A composited widget still blocks openings in windows underneath.
+            // An ordinary window drawn behind a widget still occludes deeper
+            // windows. An unlisted interactive widget remains a blocker too.
             self.layers.push(WindowLayer {
                 rect,
                 reveal: reveal && !composite,
