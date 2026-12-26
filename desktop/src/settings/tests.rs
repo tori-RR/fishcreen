@@ -995,7 +995,71 @@ fn one_second_wait_and_leave_switch_apply_without_hardware_dimming(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut TestAppContext) {
+fn blackout_method_and_time_follow_each_other_and_feed_preview(cx: &mut TestAppContext) {
+    use super::BlackoutStyle;
+    cx.update(gpui_kit::init);
+    let (sender, rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(1800.)), |window, cx| {
+        let content = cx.new(|cx| Settings::new(sample(), false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("blackout-fade").value(), Some("5.0"));
+        window.within("blackout-kind").click(0usize, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("blackout-fade").value(), Some("0.0"));
+        assert_eq!(
+            view.read(cx).draft().get_effective_profile().blackout_style,
+            BlackoutStyle::Instant
+        );
+        window.within("blackout-kind").click(1usize, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("blackout-fade").value(), Some("5.0"));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for (seconds, style) in [("0", BlackoutStyle::Instant), ("2.4", BlackoutStyle::Fade)] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("blackout-fade", cx);
+            window.press("ctrl-a", cx);
+            window.input(seconds, cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, _, cx| {
+            let draft = view.read(cx).draft();
+            assert_eq!(draft.mode, Mode::Daily);
+            assert_eq!(draft.get_effective_profile().blackout_style, style);
+        })
+        .unwrap();
+    }
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.within("blackout-style").click(1usize, cx);
+        window.render_frame(cx);
+        assert!(window.find_all("blackout-fade").is_empty());
+        window.within("blackout-style").click(0usize, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("blackout-fade").value(), Some("2.4"));
+        window.click("preview-blackout", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let Event::PreviewBlackout(request) = rx.try_recv().unwrap() else {
+        panic!("expected preview");
+    };
+    assert_eq!(
+        request.profile.close_duration(),
+        std::time::Duration::from_millis(2400)
+    );
+}
+
+#[gpui_kit::test]
+fn blackout_tabs_keep_builtin_modes_and_custom_profile_independent(cx: &mut TestAppContext) {
     use super::BlackoutStyle;
     cx.update(gpui_kit::init);
     let (sender, rx) = async_channel::unbounded();
@@ -1013,12 +1077,10 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
         assert!(window.find("idle").bounds().bottom() < window.find("uncover").bounds().top());
         assert!(window.find("uncover").bounds().bottom() < style.top());
         assert_eq!(
-            view.read(cx).blackout_style.read(cx).selected_value(),
-            Some(&BlackoutStyle::Fade)
+            view.read(cx).draft().get_effective_profile().blackout_style,
+            BlackoutStyle::Fade
         );
-        window.click("blackout-style", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+        window.within("blackout-style").click(1usize, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1080,9 +1142,9 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
             (profile.slat_close_milliseconds, profile.slat_brightness),
             (5700, 62)
         );
-        window.click("blackout-style", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+        window.within("blackout-style").click(0usize, cx);
+        window.render_frame(cx);
+        window.within("blackout-kind").click(0usize, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1093,9 +1155,7 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
         );
         assert!(window.find_all("slat-dial").is_empty());
         assert!(window.find_all("slat-close").is_empty());
-        window.click("blackout-style", cx);
-        window.press("up", cx);
-        window.press("enter", cx);
+        window.within("blackout-style").click(1usize, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1152,8 +1212,8 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
     cx.update_window(handle.into(), |_, _, cx| {
         assert_eq!(view.read(cx).draft().mode, Mode::Daily);
         assert_eq!(
-            view.read(cx).blackout_style.read(cx).selected_value(),
-            Some(&BlackoutStyle::Blinds)
+            view.read(cx).draft().get_effective_profile().blackout_style,
+            BlackoutStyle::Blinds
         );
     })
     .unwrap();
@@ -1172,9 +1232,7 @@ fn saving_daily_as_a_named_preset_snapshots_the_style(cx: &mut TestAppContext) {
     let view = view.unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("blackout-style", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+        window.within("blackout-style").click(1usize, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1221,9 +1279,7 @@ fn saving_daily_as_a_named_preset_snapshots_the_style(cx: &mut TestAppContext) {
             view.read(cx).draft().get_effective_profile().blackout_style,
             super::BlackoutStyle::Blinds
         );
-        window.click("blackout-style", cx);
-        window.press("up", cx);
-        window.press("enter", cx);
+        window.within("blackout-style").click(0usize, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1278,9 +1334,7 @@ fn named_profile_edits_keep_the_selection_and_confirm_only_after_save(cx: &mut T
         window.click("fade-enabled", cx);
         assert_eq!(window.find("rename-preset").bounds(), pencil);
         assert!(!view.read(cx).dirty());
-        window.click("blackout-style", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+        window.within("blackout-style").click(1usize, cx);
     })
     .unwrap();
     cx.run_until_parked();

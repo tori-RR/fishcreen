@@ -1,5 +1,6 @@
 use crate::config::{
-    Profile, MAX_BLACKOUT_LEAVE_DELAY_MS, MAX_CLOSE_MS, MAX_SLATS, MIN_CLOSE_MS, MIN_SLATS,
+    Profile, MAX_BLACKOUT_FADE_MS, MAX_BLACKOUT_LEAVE_DELAY_MS, MAX_CLOSE_MS, MAX_SLATS,
+    MIN_CLOSE_MS, MIN_SLATS,
 };
 
 /// Slider ticks use integers, including for tenths of a second.
@@ -14,6 +15,7 @@ pub(super) enum Field {
     Idle,
     BlackoutLeaveDelay,
     Uncover,
+    BlackoutFade,
     SlatCount,
     SlatClose,
     SlatBrightness,
@@ -30,7 +32,7 @@ pub(super) struct Spec {
 }
 
 use Field::*;
-pub(super) const FIELDS: [Spec; 13] = [
+pub(super) const FIELDS: [Spec; 14] = [
     Spec {
         field: Leave,
         id: "leave",
@@ -104,6 +106,14 @@ pub(super) const FIELDS: [Spec; 13] = [
         unit: "秒",
     },
     Spec {
+        field: BlackoutFade,
+        id: "blackout-fade",
+        label: "黑屏渐变时间",
+        min: 0,
+        max: MAX_BLACKOUT_FADE_MS / 100,
+        unit: "秒",
+    },
+    Spec {
         field: SlatCount,
         id: "slat-count",
         label: "叶片数量",
@@ -141,6 +151,7 @@ impl Spec {
     pub fn enabled(&self, p: &Profile, hardware_dimming: bool, blackout: bool) -> bool {
         match self.field {
             Idle | Uncover => blackout,
+            BlackoutFade => blackout && !p.blackout_style.has_slats(),
             BlackoutLeaveDelay => blackout && p.blackout_on_leave,
             SlatCount | SlatClose | SlatBrightness | SlatTargetBrightness => {
                 blackout && p.blackout_style.has_slats()
@@ -189,6 +200,7 @@ impl Spec {
             Idle => (p.idle_blackout_milliseconds + 500) / 1000,
             BlackoutLeaveDelay => (p.blackout_leave_delay_milliseconds + 50) / 100,
             Uncover => (p.blackout_recovery_milliseconds + 50) / 100,
+            BlackoutFade => (p.blackout_fade_milliseconds + 50) / 100,
             SlatCount => p.slat_count,
             SlatClose => (p.slat_close_milliseconds + 50) / 100,
             SlatBrightness => p.slat_brightness,
@@ -207,6 +219,7 @@ impl Spec {
             Idle => p.idle_blackout_milliseconds = value * 1000,
             BlackoutLeaveDelay => p.blackout_leave_delay_milliseconds = value * 100,
             Uncover => p.blackout_recovery_milliseconds = value * 100,
+            BlackoutFade => p.set_blackout_fade(value * 100),
             SlatCount => p.slat_count = value,
             SlatClose => p.slat_close_milliseconds = value * 100,
             SlatBrightness => {

@@ -38,6 +38,8 @@ pub const MIN_SLATS: u32 = 10;
 pub const MAX_SLAT_ANGLE: u32 = 40;
 pub const MAX_SLATS: u32 = 50;
 pub const MIN_CLOSE_MS: u32 = 500;
+pub const DEFAULT_BLACKOUT_FADE_MS: u32 = 5_000;
+pub const MAX_BLACKOUT_FADE_MS: u32 = 10_000;
 pub const MAX_CLOSE_MS: u32 = 10_000;
 pub const MAX_BLACKOUT_LEAVE_DELAY_MS: u32 = 180_000;
 
@@ -78,6 +80,7 @@ pub struct Profile {
     pub brightness_fade_duration_milliseconds: u32,
     pub brightness_fade_enabled: bool,
     pub blackout_style: BlackoutStyle,
+    pub blackout_fade_milliseconds: u32,
     pub slat_count: u32,
     #[serde(
         rename = "slatPerspectiveDegrees",
@@ -106,6 +109,7 @@ impl Default for Profile {
             brightness_fade_duration_milliseconds: 300,
             brightness_fade_enabled: true,
             blackout_style: BlackoutStyle::Fade,
+            blackout_fade_milliseconds: DEFAULT_BLACKOUT_FADE_MS,
             slat_count: 16,
             slat_perspective: 0,
             slat_brightness: 0,
@@ -121,6 +125,7 @@ impl Default for Profile {
 #[serde(default, rename_all = "camelCase")]
 pub struct BlackoutAppearance {
     blackout_style: BlackoutStyle,
+    blackout_fade_milliseconds: u32,
     slat_count: u32,
     #[serde(
         rename = "slatPerspectiveDegrees",
@@ -173,6 +178,7 @@ impl Profile {
     pub fn appearance(&self) -> BlackoutAppearance {
         BlackoutAppearance {
             blackout_style: self.blackout_style,
+            blackout_fade_milliseconds: self.blackout_fade_milliseconds,
             slat_count: self.slat_count,
             slat_perspective: self.slat_perspective,
             slat_brightness: self.slat_brightness,
@@ -183,6 +189,7 @@ impl Profile {
 
     pub fn with_appearance(mut self, appearance: BlackoutAppearance) -> Self {
         self.blackout_style = appearance.blackout_style;
+        self.blackout_fade_milliseconds = appearance.blackout_fade_milliseconds;
         self.slat_count = appearance.slat_count;
         self.slat_perspective = appearance.slat_perspective;
         self.slat_brightness = appearance.slat_brightness;
@@ -191,7 +198,27 @@ impl Profile {
         self
     }
 
+    pub fn set_blackout_fade(&mut self, milliseconds: u32) {
+        self.blackout_fade_milliseconds = milliseconds.min(MAX_BLACKOUT_FADE_MS);
+        self.blackout_style = if milliseconds == 0 {
+            BlackoutStyle::Instant
+        } else {
+            BlackoutStyle::Fade
+        };
+    }
+
     pub fn normalize(&mut self) {
+        // Older Instant profiles inherit the serde default of five seconds.
+        if self.blackout_style == BlackoutStyle::Instant {
+            self.blackout_fade_milliseconds = 0;
+        }
+        if self.blackout_fade_milliseconds > 0 {
+            self.blackout_fade_milliseconds = self
+                .blackout_fade_milliseconds
+                .clamp(100, MAX_BLACKOUT_FADE_MS);
+        } else if self.blackout_style == BlackoutStyle::Fade {
+            self.blackout_style = BlackoutStyle::Instant;
+        }
         self.leave_delay_milliseconds = self.leave_delay_milliseconds.clamp(500, 10_000);
         self.idle_blackout_milliseconds = self.idle_blackout_milliseconds.clamp(1000, 300_000);
         self.blackout_leave_delay_milliseconds = self
@@ -1043,6 +1070,40 @@ mod tests {
         p.slat_target_brightness = 110;
         p.normalize();
         assert_eq!((p.slat_brightness, p.slat_target_brightness), (15, 15));
+    }
+
+    #[test]
+    fn legacy_blackout_defaults_and_adjustable_fade_round_trip() {
+        use BlackoutStyle::*;
+        for (json, style, ms) in [
+            (r#"{"blackoutStyle":"Instant"}"#, Instant, 0),
+            (r#"{"blackoutStyle":"Fade"}"#, Fade, 5000),
+            (
+                r#"{"blackoutStyle":"Fade","blackoutFadeMilliseconds":0}"#,
+                Instant,
+                0,
+            ),
+            (
+                r#"{"blackoutStyle":"Fade","blackoutFadeMilliseconds":99000}"#,
+                Fade,
+                10000,
+            ),
+            (
+                r#"{"blackoutStyle":"Fade","blackoutFadeMilliseconds":2300}"#,
+                Fade,
+                2300,
+            ),
+        ] {
+            let mut profile: Profile = serde_json::from_str(json).unwrap();
+            profile.normalize();
+            assert_eq!(profile.blackout_style, style);
+            assert_eq!(profile.close_duration().as_millis(), ms);
+            let mut settings = AppSettings::default();
+            settings.builtin_appearance = Some(profile.appearance());
+            settings.custom_profile = profile;
+            settings.normalize();
+            assert_eq!(json_round_trip(&settings), settings);
+        }
     }
 
     #[test]

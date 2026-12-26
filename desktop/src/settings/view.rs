@@ -6,6 +6,7 @@ use gpui_kit::{
         h_flex,
         scroll::ScrollableElement,
         switch::Switch,
+        tab::{Tab, TabBar},
         tooltip::Tooltip,
         v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable,
     },
@@ -569,6 +570,35 @@ impl Settings {
         let ddc = self.ddc_available();
         let hardware = ddc && draft.hardware_dimming_enabled;
         let width = if compact { rems(10.75) } else { SELECT_WIDTH };
+        let segments = |id: &'static str,
+                        labels: [&'static str; 2],
+                        second: bool,
+                        choose: fn(&mut Profile, bool)| {
+            let tabs = TabBar::new((id, 0usize))
+                .segmented()
+                .w_full()
+                .selected_index(usize::from(second))
+                .children(labels.map(|label| {
+                    Tab::new()
+                        .label(label)
+                        .flex_1()
+                        .justify_center()
+                        .disabled(self.busy)
+                }))
+                .on_click(cx.listener(move |this, index: &usize, window, cx| {
+                    if second != (*index == 1) && !this.busy {
+                        let mut profile = Self::profile(&this.draft());
+                        choose(&mut profile, *index == 1);
+                        this.change_appearance(profile, window, cx);
+                    }
+                }));
+            div()
+                .id(id)
+                .w(width)
+                .flex_shrink_0()
+                .child(tabs)
+                .test_support()
+        };
         let number = |field: Field| {
             let n = &self.numbers[field as usize];
             let spec = n.spec;
@@ -772,15 +802,13 @@ impl Settings {
                         h_flex()
                             .flex_shrink_0()
                             .gap_2()
-                            .child(
-                                div().w(width).child(
-                                    Select::new(&self.blackout_style)
-                                        .id("blackout-style")
-                                        .accessibility_label("熄屏样式")
-                                        .w_full()
-                                        .disabled(self.busy),
-                                ),
-                            )
+                            .child(segments("blackout-style", ["黑屏", "百叶窗"], p.blackout_style.has_slats(), |profile, blinds| {
+                                if blinds {
+                                    profile.blackout_style = BlackoutStyle::Blinds;
+                                } else {
+                                    profile.set_blackout_fade(profile.blackout_fade_milliseconds);
+                                }
+                            }))
                             .child(
                                 Button::new("preview-blackout")
                                     .w(rems(3.25))
@@ -818,6 +846,16 @@ impl Settings {
                     rows.push(number(Field::SlatClose));
                     rows.push(number(Field::SlatBrightness));
                     rows.push(number(Field::SlatTargetBrightness));
+                } else {
+                    rows.push(row(
+                        "黑屏方式",
+                        None,
+                        segments("blackout-kind", ["直接黑屏", "渐变黑屏"], p.blackout_style == BlackoutStyle::Fade, |profile, fade| {
+                            profile.set_blackout_fade(if fade { crate::config::DEFAULT_BLACKOUT_FADE_MS } else { 0 });
+                        }),
+                        false,
+                    ));
+                    rows.push(number(Field::BlackoutFade));
                 }
                 rows.extend([
                     toggle(

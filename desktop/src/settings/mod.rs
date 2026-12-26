@@ -447,7 +447,6 @@ struct Settings {
     preset_edit: Option<PresetEdit>,
     preset_saved: Option<(u64, Task<()>)>,
     preset_name: Entity<InputState>,
-    blackout_style: Picker<BlackoutStyle>,
     blackout_preview: Option<Task<()>>,
     processes: Entity<SelectState<ProcessChoices>>,
     window_pick: Option<(native::picker::WindowPicker, Task<()>)>,
@@ -512,16 +511,6 @@ impl Settings {
         let (mode, mode_subscription) = Self::mode_picker(settings, window, cx);
         let preset_name = cx.new(|cx| InputState::new(window, cx));
         let profile = Self::profile(settings);
-        let blackout_style = picker(
-            vec![
-                Choice(BlackoutStyle::Fade, "渐变黑屏（默认）".into()),
-                Choice(BlackoutStyle::Blinds, "百叶窗".into()),
-                Choice(BlackoutStyle::Instant, "直接黑屏".into()),
-            ],
-            &profile.blackout_style,
-            window,
-            cx,
-        );
         let appearance = picker(
             vec![
                 Choice(ThemeMode::System, "跟随系统".into()),
@@ -563,15 +552,6 @@ impl Settings {
             cx.subscribe_in(&preset_name, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.save_preset(window, cx);
-                }
-            }),
-            cx.subscribe_in(&blackout_style, window, |this, _, event, window, cx| {
-                if let SelectEvent::Confirm(Some(style)) = event {
-                    let mut profile = Self::profile(&this.draft());
-                    if profile.blackout_style != *style {
-                        profile.blackout_style = *style;
-                        this.change_appearance(profile, window, cx);
-                    }
                 }
             }),
             cx.subscribe_in(&appearance, window, |this, _, event, window, cx| {
@@ -657,7 +637,6 @@ impl Settings {
             preset_edit: None,
             preset_saved: None,
             preset_name,
-            blackout_style,
             blackout_preview: None,
             processes,
             window_pick: None,
@@ -979,11 +958,6 @@ impl Settings {
             self.perspective
                 .update(cx, |state, cx| state.set_value(angle, window, cx));
         }
-        if self.blackout_style.read(cx).selected_value() != Some(&p.blackout_style) {
-            self.blackout_style.update(cx, |state, cx| {
-                state.set_selected_value(&p.blackout_style, window, cx)
-            });
-        }
         let hardware = self.ddc_available() && draft.hardware_dimming_enabled;
         for n in &mut self.numbers {
             let ticks = n.spec.ticks(&p) as f32;
@@ -1044,7 +1018,8 @@ impl Settings {
         if spec.ticks(&p) != value {
             spec.write(&mut p, value);
             match spec.field {
-                Field::SlatCount
+                Field::BlackoutFade
+                | Field::SlatCount
                 | Field::SlatClose
                 | Field::SlatBrightness
                 | Field::SlatTargetBrightness => self.change_appearance(p, window, cx),
@@ -1081,6 +1056,7 @@ impl Settings {
         }
         self.capture_number_edits(cx);
         for field in [
+            Field::BlackoutFade,
             Field::SlatCount,
             Field::SlatClose,
             Field::SlatBrightness,

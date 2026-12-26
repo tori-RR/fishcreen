@@ -15,7 +15,7 @@ pub fn slat_projection(degrees: u32) -> f64 {
 impl Profile {
     pub fn close_duration(&self) -> Duration {
         match self.blackout_style {
-            BlackoutStyle::Fade => Duration::from_secs(5),
+            BlackoutStyle::Fade => Duration::from_millis(self.blackout_fade_milliseconds.into()),
             BlackoutStyle::Instant => Duration::ZERO,
             _ => Duration::from_millis(self.slat_close_milliseconds.into()),
         }
