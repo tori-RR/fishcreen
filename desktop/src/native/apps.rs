@@ -1,5 +1,6 @@
-use super::{win_error, CloseHandle};
+use super::win_error;
 use std::collections::HashSet;
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::{
     ProcessStatus::K32EnumProcesses,
     Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},

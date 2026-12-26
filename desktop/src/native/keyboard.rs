@@ -1,15 +1,16 @@
 //! Keyboard activity belongs to the foreground window's monitor. Use the
 //! existing tray message pump and never request the raw key data.
-use super::{
-    win_error, GetForegroundWindow, GetMonitorInfoW, HWND, LPARAM, LRESULT, MONITORINFO, WPARAM,
-};
+use super::win_error;
 use std::{mem::size_of, ptr::null_mut, sync::Mutex};
 use tray_icon::TrayIcon;
-use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+};
 use windows_sys::Win32::UI::{
     Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE},
     Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-    WindowsAndMessaging::{WM_INPUT, WM_NCDESTROY},
+    WindowsAndMessaging::{GetForegroundWindow, WM_INPUT, WM_NCDESTROY},
 };
 
 // Coalesce input between engine samples. Only a point on the monitor crosses

@@ -1,6 +1,6 @@
 //! Transparent windows have no rectangular "visible area". Let DWM blend
 //! their live pixels onto the curtain instead of cutting through to the desktop.
-use super::{intersection_in_overlay, Rect, WindowLayer};
+use super::{window::intersection_in_overlay, Rect};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Dwm::{
@@ -12,6 +12,12 @@ use windows_sys::Win32::{
         WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT, WS_POPUP,
     },
 };
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct WindowLayer {
+    pub rect: Rect,
+    pub reveal: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Plan {

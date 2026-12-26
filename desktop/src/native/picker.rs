@@ -1,8 +1,9 @@
 //! GPUI-Fast owns mouse capture. Keep the preview frame and cursor local to
 //! the settings thread, and resolve the executable only on button release.
 use super::{
-    application_window, apps, cursor_position, overlay_dimensions, wide, win_error, window_frame,
-    OwnedRegion, Rect,
+    apps, cursor_position, wide, win_error,
+    window::{application_window, overlay_dimensions, window_frame, OwnedRegion},
+    Rect,
 };
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
