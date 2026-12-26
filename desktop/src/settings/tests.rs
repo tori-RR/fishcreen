@@ -188,10 +188,7 @@ fn switching_screens_keeps_separate_unsaved_edits(cx: &mut TestAppContext) {
         for id in ["refresh-ddc", "add-preset"] {
             let button = window.find(id).bounds();
             assert_eq!(button.size, size(px(32.), px(32.)));
-            assert_eq!(
-                button.right(),
-                window.find("preview-blackout").bounds().right()
-            );
+            assert_eq!(button.right(), style.right());
             assert_eq!(button.left() - screen.right(), px(8.));
         }
         assert!(window.find_all("add-screen").is_empty());
@@ -1073,7 +1070,12 @@ fn blackout_tabs_keep_builtin_modes_and_custom_profile_independent(cx: &mut Test
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let style = window.find("blackout-style").bounds();
-        assert!(window.find("preview-blackout").bounds().left() > style.right());
+        assert_eq!(
+            style.left() - window.find("preview-blackout").bounds().right(),
+            px(8.)
+        );
+        let kind = window.find("blackout-kind").bounds();
+        assert_eq!((style.left(), style.right()), (kind.left(), kind.right()));
         assert!(window.find("idle").bounds().bottom() < window.find("uncover").bounds().top());
         assert!(window.find("uncover").bounds().bottom() < style.top());
         assert_eq!(
@@ -1638,10 +1640,8 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
         assert!(window.find("selected-ddc").bounds().right() < mode.left());
         let style = window.find("blackout-style").bounds();
         assert_eq!(screen.size.width, style.size.width);
-        assert_eq!(
-            window.find("refresh-ddc").bounds().right(),
-            window.find("preview-blackout").bounds().right()
-        );
+        assert_eq!(window.find("refresh-ddc").bounds().right(), style.right());
+        assert!(window.find("preview-blackout").bounds().right() < style.left());
         assert_eq!((mode.left(), mode.right()), (screen.left(), screen.right()));
         assert!(window.find("add-preset").bounds().right() <= px(420.));
         assert!(window.find("github").bounds().right() < window.find("restore").bounds().left());

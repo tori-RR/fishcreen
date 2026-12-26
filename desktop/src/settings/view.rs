@@ -802,13 +802,6 @@ impl Settings {
                         h_flex()
                             .flex_shrink_0()
                             .gap_2()
-                            .child(segments("blackout-style", ["黑屏", "百叶窗"], p.blackout_style.has_slats(), |profile, blinds| {
-                                if blinds {
-                                    profile.blackout_style = BlackoutStyle::Blinds;
-                                } else {
-                                    profile.set_blackout_fade(profile.blackout_fade_milliseconds);
-                                }
-                            }))
                             .child(
                                 Button::new("preview-blackout")
                                     .w(rems(3.25))
@@ -832,7 +825,14 @@ impl Settings {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_preview(window, cx)
                                     })),
-                            ),
+                            )
+                            .child(segments("blackout-style", ["黑屏", "百叶窗"], p.blackout_style.has_slats(), |profile, blinds| {
+                                if blinds {
+                                    profile.blackout_style = BlackoutStyle::Blinds;
+                                } else {
+                                    profile.set_blackout_fade(profile.blackout_fade_milliseconds);
+                                }
+                            })),
                         false,
                     ),
                 ]);
