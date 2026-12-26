@@ -38,7 +38,7 @@ pub const MIN_SLATS: u32 = 10;
 pub const MAX_SLATS: u32 = 50;
 pub const MIN_CLOSE_MS: u32 = 500;
 pub const MAX_CLOSE_MS: u32 = 10_000;
-pub const MAX_BLACKOUT_LEAVE_DELAY_MS: u32 = 10_000;
+pub const MAX_BLACKOUT_LEAVE_DELAY_MS: u32 = 180_000;
 
 impl BlackoutStyle {
     pub fn has_slats(self) -> bool {
@@ -926,7 +926,7 @@ mod tests {
         assert_eq!(settings.custom_profile.idle_blackout_milliseconds, 1000);
         assert!(settings.custom_profile.blackout_on_leave);
         assert_eq!(settings.custom_profile.blackout_leave_delay_milliseconds, 0);
-        settings.custom_profile.blackout_leave_delay_milliseconds = 2300;
+        settings.custom_profile.blackout_leave_delay_milliseconds = 180_000;
         settings.presets.push(Preset {
             id: 1,
             name: "离屏".into(),
@@ -935,7 +935,7 @@ mod tests {
         });
         settings.selected_preset = Some(1);
         assert_eq!(json_round_trip(&settings), settings);
-        for (input, expected) in [(-1, 0), (10_001, 10_000)] {
+        for (input, expected) in [(-1, 0), (10_001, 10_001), (180_001, 180_000)] {
             let parsed =
                 parse_legacy_settings(&format!("CustomBlackoutLeaveDelayMilliseconds={input}\n"));
             assert_eq!(

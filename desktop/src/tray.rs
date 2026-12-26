@@ -310,6 +310,9 @@ pub fn start(
         .with_menu_on_left_click(false)
         .build()?;
     screen_rows::install(&icon, &menu, dark);
+    if let Err(error) = native::keyboard::install(&icon) {
+        config::log_error(&error);
+    }
     let clicks = tx.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {

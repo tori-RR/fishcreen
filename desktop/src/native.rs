@@ -75,6 +75,7 @@ const COVERAGE_POLL_MILLISECONDS: u32 = 100;
 
 pub mod appearance;
 pub mod apps;
+pub mod keyboard;
 pub mod picker;
 mod slat_paint;
 mod surfaces;

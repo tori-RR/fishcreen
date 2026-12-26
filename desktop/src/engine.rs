@@ -23,6 +23,9 @@ use std::{
 };
 
 const CURSOR_INTERVAL: Duration = Duration::from_millis(75);
+// Bridge gaps between keystrokes even for immediate blackout. Longer leave
+// delays run from the last input, not from the end of this grace period.
+const TYPING_GRACE: Duration = Duration::from_secs(1);
 const MONITOR_INTERVAL: Duration = Duration::from_secs(30);
 const MONITOR_ERROR_INTERVAL: Duration = Duration::from_secs(3);
 const MONITOR_EVENT_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -510,6 +513,7 @@ impl Runtime {
             }
             if now >= self.next_cursor_check {
                 self.next_cursor_check = now + CURSOR_INTERVAL;
+                let keyboard = native::keyboard::take_activity();
                 let paused = self.panels.iter().any(|p| p.confirming_recovery);
                 if !paused && self.panels.iter().any(|p| p.sampling()) {
                     let cursor = native::cursor_position();
@@ -521,6 +525,9 @@ impl Runtime {
                         if panel.sampling()
                             && !self.preview.as_ref().is_some_and(|p| p.covers(&panel.id))
                         {
+                            if let Some(point) = keyboard {
+                                panel.keyboard_activity(now, point);
+                            }
                             panel.check_cursor(now, &cursor, blocked);
                         }
                     }
@@ -632,7 +639,8 @@ struct Controller {
     worker: Sender<WorkerCommand>,
     feedback: Receiver<Feedback>,
     previous_cursor: Option<(i32, i32)>,
-    last_movement: Instant,
+    last_activity: Instant,
+    typing_until: Instant,
     outside_since: Option<Instant>,
     intent: IntentTracker,
     operation_pending: bool,
@@ -680,7 +688,8 @@ impl Controller {
             worker,
             feedback,
             previous_cursor: None,
-            last_movement: now,
+            last_activity: now,
+            typing_until: now,
             outside_since: None,
             intent: IntentTracker::new(generation),
             operation_pending: false,
@@ -788,7 +797,8 @@ impl Controller {
     }
 
     fn reset_activity(&mut self) {
-        self.last_movement = Instant::now();
+        self.last_activity = Instant::now();
+        self.typing_until = self.last_activity;
         self.outside_since = None;
         self.previous_cursor = None;
     }
@@ -824,6 +834,18 @@ impl Controller {
             && cursor_sampling_allowed(self.settings.mode, self.suspended, self.confirming_recovery)
     }
 
+    fn keyboard_activity(&mut self, now: Instant, (x, y): (i32, i32)) {
+        if self
+            .monitor
+            .as_ref()
+            .is_some_and(|m| m.bounds.contains(x, y))
+        {
+            self.last_activity = now;
+            self.typing_until = now + TYPING_GRACE;
+            self.outside_since = None;
+        }
+    }
+
     fn check_cursor(&mut self, now: Instant, sample: &Result<(i32, i32), String>, blocked: bool) {
         let cursor = match sample {
             Ok(cursor) => {
@@ -850,7 +872,7 @@ impl Controller {
         let profile = self.settings.get_effective_profile();
         if self.previous_cursor != Some(cursor) {
             self.previous_cursor = Some(cursor);
-            self.last_movement = now;
+            self.last_activity = now;
         }
         let outside_ms = if inside {
             self.outside_since = None;
@@ -859,8 +881,9 @@ impl Controller {
             now.duration_since(*self.outside_since.get_or_insert(now))
                 .as_millis() as u64
         };
-        let idle_ms = now.duration_since(self.last_movement).as_millis() as u64;
-        let actions = cursor_actions(&self.settings, inside, outside_ms, idle_ms, &profile);
+        let idle_ms = now.duration_since(self.last_activity).as_millis() as u64;
+        let focused = inside || now < self.typing_until;
+        let actions = cursor_actions(&self.settings, focused, outside_ms, idle_ms, &profile);
         if let Some(intent) = actions.brightness.filter(|_| !blocked) {
             self.transition(intent, false, false);
         }
@@ -871,11 +894,14 @@ impl Controller {
                 if let Some(left) = self.outside_since.filter(|_| profile.blackout_on_leave) {
                     left + Duration::from_millis(profile.blackout_leave_delay_milliseconds.into())
                 } else {
-                    self.last_movement
+                    self.last_activity
                         + Duration::from_millis(profile.idle_blackout_milliseconds.into())
                 };
-            self.overlay_animation
-                .set_target(1.0, profile.close_duration(), started);
+            self.overlay_animation.set_target(
+                1.0,
+                profile.close_duration(),
+                started.max(self.typing_until),
+            );
         } else {
             let recovery = Duration::from_millis(profile.blackout_recovery_milliseconds.into());
             self.overlay_animation.set_target(0.0, recovery, now);
@@ -2030,6 +2056,76 @@ mod tests {
     }
 
     #[test]
+    fn typing_wakes_only_its_screen_and_restarts_leave_and_idle_timers() {
+        let settings = AppSettings {
+            screen: crate::config::ScreenSettings {
+                target_stable_id: PANEL_A.into(),
+                mode: Mode::Custom,
+                custom_profile: Profile {
+                    blackout_style: crate::config::BlackoutStyle::Instant,
+                    blackout_on_leave: true,
+                    blackout_leave_delay_milliseconds: 0,
+                    blackout_recovery_milliseconds: 0,
+                    ..Profile::movie()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut panel = Controller::new(&settings, PANEL_A.into(), 0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        panel.worker = tx;
+        panel.update_monitor(&[Monitor {
+            stable_id: PANEL_A.into(),
+            name: "Test".into(),
+            gdi_name: "DISPLAY1".into(),
+            primary: false,
+            bounds: Rect {
+                left: -100,
+                top: 0,
+                right: 0,
+                bottom: 100,
+            },
+            ddc_brightness: Some(true),
+        }]);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let outside = Ok((50, 50));
+        panel.check_cursor(start, &outside, false);
+        assert_eq!(panel.overlay_animation.tick(start), Some(1.));
+        panel.keyboard_activity(at(500), (0, 0));
+        panel.check_cursor(at(500), &outside, false);
+        assert!(
+            matches!(rx.try_recv(),Ok(WorkerCommand::Change(req)) if req.intent == BrightnessIntent::Dimmed)
+        );
+        assert!(panel.overlay_animation.next_deadline().is_none());
+        panel.keyboard_activity(at(600), (-100, 0));
+        panel.check_cursor(at(600), &outside, false);
+        assert_eq!(panel.overlay_animation.tick(at(600)), Some(0.));
+        assert!(
+            matches!(rx.try_recv(),Ok(WorkerCommand::Change(req)) if req.intent == BrightnessIntent::Restored)
+        );
+        panel.keyboard_activity(at(1400), (-100, 0));
+        panel.check_cursor(at(1400), &outside, false);
+        panel.check_cursor(at(2399), &outside, false);
+        assert!(panel.overlay_animation.next_deadline().is_none());
+        assert!(rx.try_recv().is_err());
+        panel.check_cursor(at(2400), &outside, false);
+        assert_eq!(panel.overlay_animation.tick(at(2400)), Some(1.));
+
+        // A stationary pointer on the typing screen should not cause idle blackout.
+        let inside = Ok((-50, 50));
+        panel.check_cursor(at(2500), &inside, false);
+        assert_eq!(panel.overlay_animation.tick(at(2500)), Some(0.));
+        panel.keyboard_activity(at(3300), (-100, 0));
+        panel.check_cursor(at(3300), &inside, false);
+        panel.check_cursor(at(4299), &inside, false);
+        assert!(panel.overlay_animation.next_deadline().is_none());
+        panel.check_cursor(at(4300), &inside, false);
+        assert_eq!(panel.overlay_animation.tick(at(4300)), Some(1.));
+    }
+
+    #[test]
     fn leave_delay_restarts_after_return_and_ignores_shorter_idle_timeout() {
         let settings = AppSettings {
             screen: crate::config::ScreenSettings {
@@ -2080,6 +2176,20 @@ mod tests {
         }
         panel.check_cursor(at(4600), &Ok((25, 50)), false);
         assert_eq!(panel.overlay_animation.tick(at(4600)), Some(1.0));
+
+        panel
+            .settings
+            .custom_profile
+            .blackout_leave_delay_milliseconds = 180_000;
+        panel.keyboard_activity(at(5000), (-100, 0));
+        panel.check_cursor(at(5000), &Ok((25, 50)), false);
+        assert_eq!(panel.overlay_animation.tick(at(6000)), Some(0.));
+        panel.keyboard_activity(at(180_000), (-100, 0));
+        panel.check_cursor(at(180_000), &Ok((25, 50)), false);
+        panel.check_cursor(at(359_999), &Ok((25, 50)), false);
+        assert!(panel.overlay_animation.next_deadline().is_none());
+        panel.check_cursor(at(360_000), &Ok((25, 50)), false);
+        assert_eq!(panel.overlay_animation.tick(at(360_000)), Some(1.));
     }
 
     #[test]

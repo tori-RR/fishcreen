@@ -818,6 +818,10 @@ fn one_second_wait_and_leave_switch_apply_without_hardware_dimming(cx: &mut Test
         assert!(window.find_all("blackout-leave-delay").is_empty());
         window.click("blackout-on-leave", cx);
         assert_eq!(window.find("blackout-leave-delay").value(), Some("2.3"));
+        window.click("blackout-leave-delay", cx);
+        window.press("ctrl-a", cx);
+        window.input("180", cx);
+        window.press("enter", cx);
         window.click("idle", cx);
         window.press("ctrl-a", cx);
         window.input("1", cx);
@@ -833,7 +837,7 @@ fn one_second_wait_and_leave_switch_apply_without_hardware_dimming(cx: &mut Test
     let profile = settings.get_effective_profile();
     assert_eq!(profile.idle_blackout_milliseconds, 1000);
     assert!(profile.blackout_on_leave);
-    assert_eq!(profile.blackout_leave_delay_milliseconds, 2300);
+    assert_eq!(profile.blackout_leave_delay_milliseconds, 180_000);
 }
 
 #[gpui_kit::test]
