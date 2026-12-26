@@ -142,7 +142,7 @@ mod tests {
                 profile: Profile {
                     blackout_style: style,
                     slat_close_milliseconds: 5800,
-                    slat_perspective: true,
+                    slat_perspective: 40,
                     slat_brightness: 78,
                     blackout_recovery_milliseconds: 1200,
                     ..Profile::daily()

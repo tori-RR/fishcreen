@@ -108,7 +108,7 @@ mod tests {
     fn brightness_scales_the_finish_without_changing_the_selected_edge() {
         use crate::config::Profile;
         let mut finish = Finish::default();
-        for perspective in [false, true] {
+        for perspective in [0, 20, 40] {
             let mut light = 0;
             for level in [0, 25, 50, 100] {
                 let profile = Profile {
@@ -118,7 +118,10 @@ mod tests {
                     ..Profile::daily()
                 };
                 let f = OverlayFrame::from_profile(&profile, 0.45).blinds.unwrap();
-                assert_eq!(f.slats(800, 900).any(|s| s.right_inset > 0), perspective);
+                assert_eq!(
+                    f.slats(800, 900).any(|s| s.right_inset > 0),
+                    perspective > 0
+                );
                 assert_eq!(f.vintage(), level != 0);
                 finish.render(f, 800, 900);
                 let red = finish.pixels[6 * finish.stride() + 100] >> 16;

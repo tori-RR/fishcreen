@@ -6,7 +6,6 @@ use gpui_kit::{
         h_flex,
         scroll::ScrollableElement,
         switch::Switch,
-        tab::{Tab, TabBar},
         tooltip::Tooltip,
         v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable,
     },
@@ -14,6 +13,33 @@ use gpui_kit::{
 };
 
 const SELECT_WIDTH: Rems = rems(13.5);
+
+fn slat_sketch(degrees: u32) -> impl IntoElement {
+    // Show one blade halfway through its turn, with equal height and depth.
+    let projection = crate::overlay_animation::slat_projection(degrees) as f32;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let pad = px(2.);
+            let top = bounds.top() + pad;
+            let bottom = bounds.bottom() - pad;
+            let left = bounds.left() + pad;
+            let right = bounds.right() - pad;
+            let inset = (bottom - top) * projection;
+            let mut path = PathBuilder::stroke(px(1.5));
+            path.move_to(point(left + inset, top));
+            path.line_to(point(right, top));
+            path.line_to(point(right - inset, bottom));
+            path.line_to(point(left, bottom));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, cx.theme().foreground);
+            }
+        },
+    )
+    .w(rems(2.5))
+    .h(rems(1.2))
+    .flex_shrink_0()
+}
 
 fn status_dot(active: bool, cx: &App) -> Div {
     div()
@@ -783,30 +809,11 @@ impl Settings {
                     ),
                 ]);
                 if p.blackout_style.has_slats() {
-                    let tabs = TabBar::new("slat-style")
-                        .segmented()
-                        .w_full()
-                        .selected_index(usize::from(p.slat_perspective))
-                        .children(["垂直", "立体"].map(|label| {
-                            Tab::new()
-                                .label(label)
-                                .flex_1()
-                                .justify_center()
-                                .disabled(self.busy)
-                        }))
-                        .on_click(cx.listener(|this, index: &usize, window, cx| {
-                            let mut profile = Self::profile(&this.draft());
-                            if profile.slat_perspective != (*index == 1) {
-                                profile.slat_perspective = *index == 1;
-                                this.change_appearance(profile, window, cx);
-                            }
-                        }));
-                    rows.push(row(
-                        "叶片风格",
-                        None,
-                        div().id("slat-tabs").w(width).flex_shrink_0().child(tabs),
-                        false,
-                    ));
+                    let angle = self.dial_angle(p.slat_perspective);
+                    rows.push(row("叶片风格", None, h_flex()
+                        .gap_3().justify_between().flex_shrink_0()
+                        .child(slat_sketch(angle))
+                        .child(self.slat_dial(angle, width, cx)), compact));
                     rows.push(number(Field::SlatCount));
                     rows.push(number(Field::SlatClose));
                     rows.push(number(Field::SlatBrightness));
@@ -913,11 +920,17 @@ impl Render for Settings {
             .key_context("Fishcreen")
             .track_focus(&self.focus)
             .tab_group()
+            .when(self.dial.is_some(), |el| {
+                el.on_mouse_move(cx.listener(Self::move_dial))
+            })
+            .capture_any_mouse_up(cx.listener(Self::release_dial))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_dial))
             .capture_any_mouse_up(cx.listener(Self::finish_window_pick))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_window_pick))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"
-                    && (this.blackout_preview.take().is_some()
+                    && (this.dial.take().is_some()
+                        || this.blackout_preview.take().is_some()
                         || this.window_pick.take().is_some()
                         || (!this.busy && this.preset_edit.take().is_some()))
                 {

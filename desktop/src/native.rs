@@ -1704,7 +1704,7 @@ mod tests {
             let profile = Profile {
                 blackout_style: BlackoutStyle::Blinds,
                 slat_count: 10,
-                slat_perspective: true,
+                slat_perspective: 40,
                 slat_brightness: 100,
                 slat_target_brightness: target,
                 ..Profile::daily()

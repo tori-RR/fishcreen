@@ -1,3 +1,4 @@
+mod dial;
 mod fields;
 mod hover_label;
 use hover_label::HoverLabel;
@@ -452,6 +453,7 @@ struct Settings {
     window_pick: Option<(native::picker::WindowPicker, Task<()>)>,
     loading_processes: bool,
     appearance: Picker<ThemeMode>,
+    dial: Option<dial::Gesture>,
     numbers: Vec<Number>,
     sender: Sender<Event>,
     busy: bool,
@@ -566,6 +568,11 @@ impl Settings {
                     this.changed(cx);
                 }
             }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() && this.dial.take().is_some() {
+                    cx.notify();
+                }
+            }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 theme::apply(this.draft().theme_mode, window, cx);
             }),
@@ -642,6 +649,7 @@ impl Settings {
             window_pick: None,
             loading_processes: false,
             appearance,
+            dial: None,
             numbers,
             sender,
             busy: false,
@@ -903,6 +911,7 @@ impl Settings {
         }
         self.blackout_preview = None;
         self.window_pick = None;
+        self.dial = None;
         self.preset_saved = None;
         let previous = std::mem::replace(&mut self.edits.selected, id.to_owned());
         let edits = std::mem::take(&mut self.edits.screen);
@@ -1102,6 +1111,7 @@ impl Settings {
         }
         self.blackout_preview = None;
         self.window_pick = None;
+        self.dial = None;
         self.preset_edit = None;
         self.preset_saved = None;
         if self.edits.theme.is_some() {

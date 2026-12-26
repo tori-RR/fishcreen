@@ -650,6 +650,89 @@ fn process_picker_adds_once_and_keeps_the_list_when_disabled(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn slat_dial_taps_drags_and_discards_a_cancelled_hold(cx: &mut TestAppContext) {
+    use gpui_kit::{point, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    cx.update(gpui_kit::init);
+    let (sender, _rx) = async_channel::unbounded();
+    let mut view = None;
+    let handle = cx.open_window(size(px(572.), px(2000.)), |window, cx| {
+        let mut initial = sample();
+        initial.settings.mode = Mode::Custom;
+        initial.settings.custom_profile.blackout_style = super::BlackoutStyle::Blinds;
+        let content = cx.new(|cx| Settings::new(initial, false, sender, window, cx));
+        view = Some(content.clone());
+        Root::new(content, window, cx)
+    });
+    let view = view.unwrap();
+    let position = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("slat-20", cx);
+            assert_eq!(
+                view.read(cx)
+                    .draft()
+                    .get_effective_profile()
+                    .slat_perspective,
+                20
+            );
+            let mid = window.find("slat-20").bounds().center();
+            window.drag(mid, mid + point(px(28.), px(0.)), cx);
+            assert_eq!(
+                view.read(cx)
+                    .draft()
+                    .get_effective_profile()
+                    .slat_perspective,
+                27
+            );
+            assert!(view.read(cx).dial.is_none());
+            let position = window.find("slat-10").bounds().center();
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(view.read(cx).dial.is_some());
+            assert!(window.find_all("slat-arc").is_empty());
+            position
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(320));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).dial_angle(0), 27);
+        assert!(window.find("slat-arc").visible());
+        assert!(window.find("slat-arc").bounds().size.width > px(180.));
+        window.press("escape", cx);
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.find_all("slat-arc").is_empty());
+        assert_eq!(
+            view.read(cx)
+                .draft()
+                .get_effective_profile()
+                .slat_perspective,
+            27
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn slat_brightness_controls_follow_the_edited_endpoint(cx: &mut TestAppContext) {
     use super::{
         Field::{SlatBrightness, SlatTargetBrightness},
@@ -719,7 +802,7 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
         window.render_frame(cx);
         assert!(window.find("preview-blackout").bounds().right() <= px(420.));
         window.click("active", cx);
-        window.within("slat-tabs").click(1usize, cx);
+        window.click("slat-30", cx);
         window.click("slat-brightness", cx);
         window.press("ctrl-a", cx);
         window.input("48", cx);
@@ -734,7 +817,7 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
         panic!("expected preview")
     };
     assert_eq!(request.targets, ["sample"]);
-    assert!(request.profile.slat_perspective);
+    assert_eq!(request.profile.slat_perspective, 30);
     assert_eq!(request.profile.slat_brightness, 48);
     assert_eq!(request.profile.slat_target_brightness, 20);
     assert!(!request.errors.is_closed());
@@ -899,13 +982,7 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
         assert_eq!(view.read(cx).draft().get_effective_profile().slat_count, 47);
         assert_eq!(window.find("slat-close").value(), Some("3.0"));
         assert_eq!(window.find("slat-brightness").value(), Some("0"));
-        window.within("slat-tabs").click(1usize, cx);
-        assert!(
-            view.read(cx)
-                .draft()
-                .get_effective_profile()
-                .slat_perspective
-        );
+        window.click("slat-20", cx);
         for (id, value) in [
             ("slat-close", "5.7"),
             ("slat-brightness", "62"),
@@ -938,7 +1015,7 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
             view.read(cx).draft().get_effective_profile().blackout_style,
             BlackoutStyle::Instant
         );
-        assert!(window.find_all("slat-tabs").is_empty());
+        assert!(window.find_all("slat-20").is_empty());
         assert!(window.find_all("slat-close").is_empty());
         window.click("blackout-style", cx);
         window.press("up", cx);
@@ -982,7 +1059,7 @@ fn blackout_picker_keeps_builtin_modes_and_custom_profile_independent(cx: &mut T
     assert!(!applied.settings.hardware_dimming_enabled);
     let profile = applied.settings.get_effective_profile();
     assert_eq!(profile.blackout_style, BlackoutStyle::Blinds);
-    assert!(profile.slat_perspective);
+    assert_eq!(profile.slat_perspective, 20);
     assert_eq!(profile.slat_brightness, 62);
     assert_eq!(profile.slat_target_brightness, 20);
     assert_eq!(profile.slat_close_milliseconds, 5700);

@@ -35,6 +35,7 @@ pub enum BlackoutStyle {
 }
 
 pub const MIN_SLATS: u32 = 10;
+pub const MAX_SLAT_ANGLE: u32 = 40;
 pub const MAX_SLATS: u32 = 50;
 pub const MIN_CLOSE_MS: u32 = 500;
 pub const MAX_CLOSE_MS: u32 = 10_000;
@@ -47,6 +48,21 @@ impl BlackoutStyle {
             Self::Blinds | Self::PerspectiveBlinds | Self::VintageBlinds
         )
     }
+}
+
+// Both saved profiles and the appearance shared by built-in modes used a
+// boolean before the perspective dial. Keep their two endpoints exact.
+fn read_perspective<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Perspective {
+        Legacy(bool),
+        Degrees(u32),
+    }
+    Ok(match Perspective::deserialize(deserializer)? {
+        Perspective::Legacy(on) => u32::from(on) * MAX_SLAT_ANGLE,
+        Perspective::Degrees(value) => value.min(MAX_SLAT_ANGLE),
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -63,7 +79,12 @@ pub struct Profile {
     pub brightness_fade_enabled: bool,
     pub blackout_style: BlackoutStyle,
     pub slat_count: u32,
-    pub slat_perspective: bool,
+    #[serde(
+        rename = "slatPerspectiveDegrees",
+        alias = "slatPerspective",
+        deserialize_with = "read_perspective"
+    )]
+    pub slat_perspective: u32,
     pub slat_brightness: u32,
     pub slat_target_brightness: u32,
     pub slat_close_milliseconds: u32,
@@ -86,7 +107,7 @@ impl Default for Profile {
             brightness_fade_enabled: true,
             blackout_style: BlackoutStyle::Fade,
             slat_count: 16,
-            slat_perspective: false,
+            slat_perspective: 0,
             slat_brightness: 0,
             slat_target_brightness: 0,
             slat_close_milliseconds: 3000,
@@ -101,7 +122,12 @@ impl Default for Profile {
 pub struct BlackoutAppearance {
     blackout_style: BlackoutStyle,
     slat_count: u32,
-    slat_perspective: bool,
+    #[serde(
+        rename = "slatPerspectiveDegrees",
+        alias = "slatPerspective",
+        deserialize_with = "read_perspective"
+    )]
+    slat_perspective: u32,
     slat_brightness: u32,
     slat_target_brightness: u32,
     slat_close_milliseconds: u32,
@@ -176,7 +202,7 @@ impl Profile {
             self.blackout_style,
             BlackoutStyle::PerspectiveBlinds | BlackoutStyle::VintageBlinds
         ) {
-            self.slat_perspective = true;
+            self.slat_perspective = MAX_SLAT_ANGLE;
             self.slat_brightness = if self.blackout_style == BlackoutStyle::VintageBlinds {
                 100
             } else {
@@ -184,6 +210,7 @@ impl Profile {
             };
             self.blackout_style = BlackoutStyle::Blinds;
         }
+        self.slat_perspective = self.slat_perspective.min(MAX_SLAT_ANGLE);
         self.slat_brightness = self.slat_brightness.min(100);
         self.slat_target_brightness = self.slat_target_brightness.min(self.slat_brightness);
         self.slat_close_milliseconds = self
@@ -592,7 +619,7 @@ fn parse_legacy_settings(text: &str) -> AppSettings {
     number!(slat_brightness, "CustomSlatBrightness");
     number!(slat_close_milliseconds, "CustomSlatCloseMilliseconds");
     if let Some(perspective) = get(&["CustomSlatPerspective"]).and_then(parse_bool) {
-        p.slat_perspective = perspective;
+        p.slat_perspective = u32::from(perspective) * MAX_SLAT_ANGLE;
     }
     number!(
         brightness_recovery_milliseconds,
@@ -962,11 +989,31 @@ mod tests {
     }
 
     #[test]
+    fn perspective_reads_old_switches_and_round_trips_intermediate_values() {
+        for (old, expected) in [(false, 0), (true, 40)] {
+            let json = serde_json::json!({"slatPerspective":old});
+            let profile: Profile = serde_json::from_value(json.clone()).unwrap();
+            let appearance: BlackoutAppearance = serde_json::from_value(json).unwrap();
+            assert_eq!(profile.slat_perspective, expected);
+            assert_eq!(appearance.slat_perspective, expected);
+        }
+        for (value, expected) in [(17, 17), (120, 40)] {
+            let json = serde_json::json!({"slatPerspectiveDegrees":value});
+            let profile: Profile = serde_json::from_value(json).unwrap();
+            assert_eq!(profile.slat_perspective, expected);
+            assert_eq!(
+                serde_json::to_value(profile.appearance()).unwrap()["slatPerspectiveDegrees"],
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn legacy_blinds_and_saved_presets_migrate_without_losing_their_appearance() {
         for (old, perspective, brightness) in [
-            ("Blinds", false, 0),
-            ("PerspectiveBlinds", true, 0),
-            ("VintageBlinds", true, 100),
+            ("Blinds", 0, 0),
+            ("PerspectiveBlinds", 40, 0),
+            ("VintageBlinds", 40, 100),
         ] {
             let preset = serde_json::json!([{"id":1,"name":"night","mode":"Custom",
                 "profile":{"blackoutStyle":old,"slatCount":30}}]);
@@ -1082,7 +1129,7 @@ mod tests {
         settings.custom_profile.blackout_style = BlackoutStyle::Instant;
         let blinds = Profile {
             blackout_style: BlackoutStyle::Blinds,
-            slat_perspective: true,
+            slat_perspective: 23,
             slat_count: 29,
             slat_brightness: 65,
             slat_target_brightness: 20,

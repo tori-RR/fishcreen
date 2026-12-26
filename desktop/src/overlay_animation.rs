@@ -1,9 +1,16 @@
 pub(crate) mod vintage;
 
-use crate::config::{BlackoutStyle, Profile, MAX_SLATS, MIN_SLATS};
+use crate::config::{BlackoutStyle, Profile, MAX_SLATS, MAX_SLAT_ANGLE, MIN_SLATS};
 use std::time::{Duration, Instant};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Horizontal projection per unit of remaining depth, shared with the settings sketch.
+pub fn slat_projection(degrees: u32) -> f64 {
+    // Calibrate the 40° stop to the original 0.82 projection.
+    let radians = f64::from(degrees.min(MAX_SLAT_ANGLE)).to_radians();
+    0.82 * (radians.tan() / f64::from(MAX_SLAT_ANGLE).to_radians().tan())
+}
 
 impl Profile {
     pub fn close_duration(&self) -> Duration {
@@ -65,7 +72,7 @@ impl OverlayFrame {
 pub struct BlindFrame {
     progress: u16,
     count: u32,
-    perspective: bool,
+    perspective: u32,
     brightness: u32,
     target_brightness: u32,
 }
@@ -92,6 +99,7 @@ impl BlindFrame {
         const STAGGER: f64 = 0.46;
         let count = height.clamp(1, self.count as i32);
         let progress = self.progress();
+        let projection = slat_projection(self.perspective);
         let edge = move |i: i32| (i64::from(height) * i64::from(i) / i64::from(count)) as i32;
         (0..count).filter_map(move |i| {
             let delay = STAGGER * f64::from(i) / f64::from((count - 1).max(1));
@@ -106,9 +114,9 @@ impl BlindFrame {
             // A slat pivots around its top edge. Its visible height is length *
             // sin(angle), so its remaining depth is length * cos(angle). Project
             // that depth leftwards at the free corner, using the unrounded height.
-            let right_inset = if self.perspective {
+            let right_inset = if projection > 0. {
                 let depth = length * (1.0 - fraction * fraction).sqrt();
-                (0.82 * depth).round().min(f64::from(width - 1)) as i32
+                (projection * depth).round().min(f64::from(width - 1)) as i32
             } else {
                 0
             };
@@ -230,12 +238,40 @@ mod tests {
         BlindFrame {
             progress: u16::from(progress) * 257,
             count: 16,
-            perspective: false,
+            perspective: 0,
             brightness: 0,
             target_brightness: 0,
         }
         .slats(1440, height)
         .map(|s| (s.top, s.bottom))
+    }
+
+    #[test]
+    fn perspective_dial_scales_only_the_open_edge() {
+        for brightness in [0, 80] {
+            let frame = BlindFrame {
+                progress: 30000,
+                count: 16,
+                perspective: 40,
+                brightness,
+                target_brightness: 0,
+            };
+            let full = frame.slats(1440, 2560).nth(8).unwrap();
+            assert!(full.right_inset > 100);
+            let mut last = -1;
+            for perspective in 0..=MAX_SLAT_ANGLE {
+                let slat = BlindFrame {
+                    perspective,
+                    ..frame
+                }
+                .slats(1440, 2560)
+                .nth(8)
+                .unwrap();
+                assert_eq!((slat.top, slat.bottom), (full.top, full.bottom));
+                assert!(slat.right_inset > last);
+                last = slat.right_inset;
+            }
+        }
     }
 
     #[test]
@@ -375,7 +411,7 @@ mod tests {
                 blinds: Some(BlindFrame {
                     progress: 128 * 257,
                     count: 16,
-                    perspective: false,
+                    perspective: 0,
                     brightness: 0,
                     target_brightness: 0,
                 })
