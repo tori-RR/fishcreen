@@ -179,16 +179,26 @@ impl WindowPolicy {
     }
 
     fn plan(&self, overlay: HWND, bounds: &Rect) -> surfaces::Plan {
-        let mut plan = surfaces::Plan::default();
         let foreground = if self.active {
             unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) }
         } else {
             null_mut()
         };
         if self.paths.is_empty() && foreground.is_null() {
-            return plan;
+            return surfaces::Plan::default();
         }
+        self.plan_for_windows(overlay, bounds, foreground, &windows_above(null_mut()))
+    }
 
+    // The snapshot is in front-to-back order. Visibility is checked at use time.
+    fn plan_for_windows(
+        &self,
+        overlay: HWND,
+        bounds: &Rect,
+        foreground: HWND,
+        windows: &[HWND],
+    ) -> surfaces::Plan {
+        let mut plan = surfaces::Plan::default();
         let mut matches = HashMap::new();
         let mut buffer = Vec::new();
         let mut listed = |window| {
@@ -204,7 +214,7 @@ impl WindowPolicy {
                         .is_some_and(|path| self.paths.contains(&path.to_lowercase()))
                 })
         };
-        for window in windows_above(null_mut()) {
+        for &window in windows {
             let Some(rect) = visible_frame(window, overlay, bounds) else {
                 continue;
             };

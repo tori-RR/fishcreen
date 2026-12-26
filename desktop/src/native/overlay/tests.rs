@@ -389,8 +389,7 @@ fn transparent_hud_does_not_punch_a_hole_or_block_a_listed_widget() {
     assert_eq!(coverage.surfaces.len(), 0);
 }
 
-#[test]
-fn whitelist_tracks_multiple_nonactivated_windows_offscreen() {
+fn offscreen_whitelist() -> (Rect, WindowPolicy) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN};
     let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } - 1500;
     let bounds = Rect {
@@ -399,8 +398,6 @@ fn whitelist_tracks_multiple_nonactivated_windows_offscreen() {
         right: left + 1400,
         bottom: 480,
     };
-    let first = HiddenWindow::new();
-    let second = HiddenWindow::new();
     let policy = WindowPolicy::new(&crate::config::AppSettings {
         screen: crate::config::ScreenSettings {
             show_whitelisted_apps: true,
@@ -409,25 +406,43 @@ fn whitelist_tracks_multiple_nonactivated_windows_offscreen() {
         },
         ..Default::default()
     });
-    for (hwnd, x) in [(first.0, left), (second.0, left + 700)] {
-        assert_ne!(
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    x,
-                    10,
-                    600,
-                    400,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                )
-            },
-            0
-        );
-    }
+    (bounds, policy)
+}
+
+fn show_offscreen(window: &HiddenWindow, x: i32) {
+    assert_ne!(
+        unsafe {
+            SetWindowPos(
+                window.0,
+                null_mut(),
+                x,
+                10,
+                600,
+                400,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        },
+        0
+    );
+}
+
+#[test]
+fn whitelist_tracks_multiple_nonactivated_windows_offscreen() {
+    let (bounds, policy) = offscreen_whitelist();
+    let first = HiddenWindow::new();
+    let second = HiddenWindow::new();
+    show_offscreen(&first, bounds.left);
+    show_offscreen(&second, bounds.left + 700);
+
+    // Offscreen coordinates are still shared with other tests and desktop HUDs.
+    // Keep real enumeration and HWND lookups, but isolate this pair of windows.
+    let mut windows = windows_above(null_mut());
+    windows.retain(|&hwnd| hwnd == first.0 || hwnd == second.0);
+    assert_eq!(windows.len(), 2);
     let uncovered = || {
-        let layers = policy.plan(null_mut(), &bounds).layers;
-        let cover = overlay_region(&bounds, None, &layers).unwrap();
+        let plan = policy.plan_for_windows(null_mut(), &bounds, null_mut(), &windows);
+        assert!(plan.tiles.is_empty());
+        let cover = overlay_region(&bounds, None, &plan.layers).unwrap();
         [300, 650, 1000].map(|x| unsafe { PtInRegion(cover.0, x, 100) == 0 })
     };
     assert_eq!(uncovered(), [true, false, true]);
@@ -435,6 +450,32 @@ fn whitelist_tracks_multiple_nonactivated_windows_offscreen() {
     assert_eq!(uncovered(), [false, false, true]);
     unsafe { ShowWindow(second.0, SW_HIDE) };
     assert_eq!(uncovered(), [false, false, false]);
+}
+
+#[test]
+fn whitelist_composites_the_window_under_a_transparent_hud_without_a_hole() {
+    let (bounds, policy) = offscreen_whitelist();
+    let app = HiddenWindow::new();
+    let hud = HiddenWindow::with_style(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+    );
+    assert_ne!(
+        unsafe { SetLayeredWindowAttributes(hud.0, 0, 128, LWA_ALPHA) },
+        0
+    );
+    show_offscreen(&app, bounds.left + 700);
+    show_offscreen(&hud, bounds.left + 700);
+    let windows = [hud.0, app.0];
+    let plan = policy.plan_for_windows(null_mut(), &bounds, null_mut(), &windows);
+    let cover = overlay_region(&bounds, None, &plan.layers).unwrap();
+    assert_ne!(unsafe { PtInRegion(cover.0, 1000, 100) }, 0);
+    assert_eq!(plan.sources_at(1000, 100), [hud.0, app.0]);
+
+    unsafe { ShowWindow(hud.0, SW_HIDE) };
+    let plan = policy.plan_for_windows(null_mut(), &bounds, null_mut(), &windows);
+    let cover = overlay_region(&bounds, None, &plan.layers).unwrap();
+    assert_eq!(unsafe { PtInRegion(cover.0, 1000, 100) }, 0);
+    assert!(plan.tiles.is_empty());
 }
 
 #[test]
