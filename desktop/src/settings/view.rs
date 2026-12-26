@@ -841,6 +841,17 @@ impl Settings {
                     rows.push(row("叶片风格", None, h_flex()
                         .gap_3().justify_between().flex_shrink_0()
                         .child(slat_sketch(angle))
+                        .child(segments("slat-style", ["垂直", "立体"], angle > 0, |profile, perspective| {
+                            profile.slat_perspective = if perspective { crate::config::MAX_SLAT_ANGLE } else { 0 };
+                        })), compact));
+                    let degrees = format!("{angle}°");
+                    rows.push(row("视角", None, h_flex()
+                        .gap_3().justify_between().flex_shrink_0()
+                        .child(div().id("slat-degrees")
+                            .w(rems(2.5)).text_right()
+                            .aria_label(degrees.clone())
+                            .child(degrees)
+                            .test_support())
                         .child(self.slat_dial(width, cx)), compact));
                     rows.push(number(Field::SlatCount));
                     rows.push(number(Field::SlatClose));

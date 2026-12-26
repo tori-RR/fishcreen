@@ -647,7 +647,7 @@ fn process_picker_adds_once_and_keeps_the_list_when_disabled(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn slat_dial_taps_drags_and_discards_a_cancelled_hold(cx: &mut TestAppContext) {
+fn slat_style_tabs_and_always_visible_angle_dial_stay_in_sync(cx: &mut TestAppContext) {
     use gpui_kit::{
         point, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
     };
@@ -663,67 +663,53 @@ fn slat_dial_taps_drags_and_discards_a_cancelled_hold(cx: &mut TestAppContext) {
         Root::new(content, window, cx)
     });
     let view = view.unwrap();
-    let mid = cx
-        .update_window(handle.into(), |_, window, cx| {
-            cx.set_reduce_motion(true);
+    cx.update_window(handle.into(), |_, window, cx| {
+        cx.set_reduce_motion(true);
+        window.render_frame(cx);
+        let tabs = window.find("slat-style").bounds();
+        let dial = window.find("slat-dial").bounds();
+        assert!(tabs.bottom() < dial.top());
+        assert_eq!((tabs.left(), tabs.right()), (dial.left(), dial.right()));
+        assert!(window.find("slat-degrees").bounds().right() < dial.left());
+        assert_eq!(window.find("slat-wheel").bounds(), dial);
+        for (index, expected) in [(1usize, "40°"), (0, "0°")] {
+            window.within("slat-style").click(index, cx);
             window.render_frame(cx);
-            let dial = window.find("slat-dial").bounds();
-            for (x, expected) in [(dial.size.width * 0.75, 40.), (dial.size.width * 0.25, 0.)] {
-                window.click_at("slat-dial", point(x, dial.size.height * 0.5), cx);
-                assert_eq!(
-                    view.read(cx).perspective.read(cx).value(),
-                    super::SliderValue::Single(expected)
-                );
-                assert_eq!(
-                    view.read(cx)
-                        .draft()
-                        .get_effective_profile()
-                        .slat_perspective,
-                    expected as u32
-                );
-            }
-            let mid = dial.center();
-            let track = view.read(cx).perspective.read(cx).bounds();
-            let thumb = window.find("slat-selection").bounds();
-            assert!((thumb.size.width - track.size.width * 0.5).abs() < px(1.));
-            window.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: thumb.center(),
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                cx,
-            );
-            window.render_frame(cx);
+            assert_eq!(window.find("slat-degrees").label(), Some(expected));
+        }
+        let mid = dial.center();
+        window.drag(mid, mid + point(dial.size.width * 0.5, px(0.)), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .draft()
+                .get_effective_profile()
+                .slat_perspective,
+            20
+        );
+        assert_eq!(window.find("slat-degrees").label(), Some("20°"));
+
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: mid,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        for (dx, expected) in [(0.1, "24°"), (-0.1, "16°")] {
             window.dispatch_event(
                 PlatformInput::MouseMove(MouseMoveEvent {
-                    position: mid,
+                    position: mid + point(dial.size.width * dx, px(0.)),
                     pressed_button: Some(MouseButton::Left),
                     ..Default::default()
                 }),
                 cx,
             );
-            mid
-        })
-        .unwrap();
-    cx.run_until_parked();
-    cx.executor()
-        .advance_clock(std::time::Duration::from_millis(320));
-    let position = cx
-        .update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.find_all("slat-wheel").is_empty());
-            assert!((window.find("slat-selection").bounds().center().x - mid.x).abs() < px(1.));
-            window.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: mid,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                cx,
-            );
+            assert_eq!(window.find("slat-degrees").label(), Some(expected));
             assert_eq!(
                 view.read(cx)
                     .draft()
@@ -731,78 +717,23 @@ fn slat_dial_taps_drags_and_discards_a_cancelled_hold(cx: &mut TestAppContext) {
                     .slat_perspective,
                 20
             );
-            window.render_frame(cx);
-            assert!((window.find("slat-selection").bounds().center().x - mid.x).abs() < px(1.));
-            let track = view.read(cx).perspective.read(cx).bounds();
-            window.drag(mid, mid + point(track.size.width * 0.0875, px(0.)), cx);
-            assert_eq!(
-                view.read(cx)
-                    .draft()
-                    .get_effective_profile()
-                    .slat_perspective,
-                27
-            );
-            assert!(view.read(cx).dial.is_none());
-            let position = mid - point(px(45.), px(0.));
-            window.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Left,
-                    position,
-                    click_count: 1,
-                    ..Default::default()
-                }),
-                cx,
-            );
-            window.render_frame(cx);
-            assert!(view.read(cx).dial.is_some());
-            assert!(window.find_all("slat-wheel").is_empty());
-            position
-        })
-        .unwrap();
-    cx.run_until_parked();
-    cx.executor()
-        .advance_clock(std::time::Duration::from_millis(320));
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(view.read(cx).dial_angle(0), 27);
-        assert!(window.find("slat-wheel").visible());
-        assert!(window.find("slat-wheel").bounds().size.width > px(180.));
-        assert_eq!(
-            window.find("slat-wheel").bounds(),
-            window.find("slat-dial").bounds()
-        );
-        let track = view.read(cx).perspective.read(cx).bounds();
-        for (dx, expected) in [(0.1, 31), (-0.1, 23)] {
-            window.dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position: position + point(track.size.width * dx, px(0.)),
-                    pressed_button: Some(MouseButton::Left),
-                    ..Default::default()
-                }),
-                cx,
-            );
-            window.render_frame(cx);
-            assert_eq!(view.read(cx).dial_angle(0), expected);
         }
         window.press("escape", cx);
         window.dispatch_event(
             PlatformInput::MouseUp(MouseUpEvent {
                 button: MouseButton::Left,
-                position,
+                position: mid,
                 click_count: 1,
                 ..Default::default()
             }),
             cx,
         );
         window.render_frame(cx);
-        assert!(window.find_all("slat-wheel").is_empty());
-        assert_eq!(
-            view.read(cx)
-                .draft()
-                .get_effective_profile()
-                .slat_perspective,
-            27
-        );
+        assert!(window.find("slat-wheel").visible());
+        assert_eq!(window.find("slat-degrees").label(), Some("20°"));
+        window.within("slat-style").click(0usize, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("slat-degrees").label(), Some("0°"));
     })
     .unwrap();
 }
@@ -878,10 +809,10 @@ fn blackout_preview_uses_unsaved_controls_and_stops_without_applying(cx: &mut Te
         assert!(window.find("preview-blackout").bounds().right() <= px(420.));
         window.click("active", cx);
         let track = view.read(cx).perspective.read(cx).bounds();
-        let start = window.find("slat-selection").bounds().center();
+        let start = track.center() - gpui_kit::point(track.size.width * 0.4, px(0.));
         window.drag(
             start,
-            start + gpui_kit::point(track.size.width * 0.375, px(0.)),
+            start + gpui_kit::point(track.size.width * 0.75, px(0.)),
             cx,
         );
         window.click("slat-brightness", cx);
@@ -1130,12 +1061,9 @@ fn blackout_tabs_keep_builtin_modes_and_custom_profile_independent(cx: &mut Test
         assert_eq!(view.read(cx).draft().get_effective_profile().slat_count, 47);
         assert_eq!(window.find("slat-close").value(), Some("3.0"));
         assert_eq!(window.find("slat-brightness").value(), Some("0"));
-        let thumb = window.find("slat-selection").bounds();
-        window.drag(
-            thumb.center(),
-            window.find("slat-dial").bounds().center(),
-            cx,
-        );
+        let dial = window.find("slat-dial").bounds();
+        let offset = gpui_kit::point(dial.size.width * 0.25, px(0.));
+        window.drag(dial.center() - offset, dial.center() + offset, cx);
         for (id, value) in [
             ("slat-close", "5.7"),
             ("slat-brightness", "62"),
