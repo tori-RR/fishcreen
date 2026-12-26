@@ -813,7 +813,7 @@ impl Settings {
                     rows.push(row("叶片风格", None, h_flex()
                         .gap_3().justify_between().flex_shrink_0()
                         .child(slat_sketch(angle))
-                        .child(self.slat_dial(angle, width, cx)), compact));
+                        .child(self.slat_dial(width, cx)), compact));
                     rows.push(number(Field::SlatCount));
                     rows.push(number(Field::SlatClose));
                     rows.push(number(Field::SlatBrightness));

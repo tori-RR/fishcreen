@@ -2,37 +2,29 @@ use super::*;
 use crate::config::MAX_SLAT_ANGLE;
 use gpui_kit::{
     base::TestSupportExt,
-    component::{
-        button::{Button, ButtonVariants},
-        h_flex, ActiveTheme, Disableable,
-    },
+    component::{h_flex, ActiveTheme},
     prelude::FluentBuilder,
 };
-
-const STOPS: [(u32, &str); 5] = [
-    (0, "slat-0"),
-    (10, "slat-10"),
-    (20, "slat-20"),
-    (30, "slat-30"),
-    (40, "slat-40"),
-];
 
 // Keep the tentative angle local until release. Escape and focus loss can
 // discard the gesture without undoing earlier edits to a named preset.
 pub(super) struct Gesture {
-    start: u32,
-    stop: u32,
+    start: f32,
+    track: Bounds<Pixels>,
     origin: Point<Pixels>,
-    angle: Option<u32>,
+    angle: Option<f32>,
     _hold: Task<()>,
 }
 
 impl Settings {
     pub(super) fn dial_angle(&self, current: u32) -> u32 {
-        self.dial.as_ref().and_then(|g| g.angle).unwrap_or(current)
+        self.dial
+            .as_ref()
+            .and_then(|g| g.angle)
+            .map_or(current, |v| v.round() as u32)
     }
 
-    fn set_angle(&mut self, degrees: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_angle(&mut self, degrees: u32, window: &mut Window, cx: &mut Context<Self>) {
         let mut profile = Self::profile(&self.draft());
         if !self.busy && profile.blackout_style.has_slats() && profile.slat_perspective != degrees {
             profile.slat_perspective = degrees;
@@ -40,10 +32,17 @@ impl Settings {
         }
     }
 
-    fn press_dial(&mut self, stop: u32, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn press_dial(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.busy || event.button != MouseButton::Left {
             return;
         }
+        let track = self.perspective.read(cx).bounds();
+        if track.size.width <= px(0.) {
+            return;
+        }
+        // Defer seeking until mouse-up. A hold anywhere on the track should
+        // enter fine adjustment without first jumping to the pointer.
+        cx.stop_propagation();
         let hold = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(280))
@@ -56,8 +55,8 @@ impl Settings {
             });
         });
         self.dial = Some(Gesture {
-            start: Self::profile(&self.draft()).slat_perspective,
-            stop,
+            start: Self::profile(&self.draft()).slat_perspective as f32,
+            track,
             origin: event.position,
             angle: None,
             _hold: hold,
@@ -81,9 +80,16 @@ impl Settings {
         if g.angle.is_none() && dx.abs() < px(4.) {
             return;
         }
-        let angle = (g.start as f32 + dx / px(4.))
-            .round()
-            .clamp(0., MAX_SLAT_ANGLE as f32) as u32;
+        let max = MAX_SLAT_ANGLE as f32;
+        if g.angle.is_none() {
+            // A direct drag on the bare track seeks like the other sliders.
+            // Grabbing the thumb (or holding first) retains its initial offset.
+            let thumb = g.track.left() + g.track.size.width * (g.start / max);
+            if (g.origin.x - thumb).abs() > px(8.) {
+                g.start = (g.origin.x - g.track.left()) / g.track.size.width * max;
+            }
+        }
+        let angle = (g.start + dx / g.track.size.width * max).clamp(0., max);
         if g.angle != Some(angle) {
             g.angle = Some(angle);
             cx.notify();
@@ -101,179 +107,111 @@ impl Settings {
         }
         let Some(g) = self.dial.take() else { return };
         if let Some(angle) = g.angle {
-            self.set_angle(angle, window, cx);
+            self.set_angle(angle.round() as u32, window, cx);
         } else if (event.position.x - g.origin.x).abs() < px(4.)
             && (event.position.y - g.origin.y).abs() < px(6.)
         {
-            self.set_angle(g.stop, window, cx);
+            let fraction = (g.origin.x - g.track.left()) / g.track.size.width;
+            self.set_angle(
+                (fraction.clamp(0., 1.) * MAX_SLAT_ANGLE as f32).round() as u32,
+                window,
+                cx,
+            );
         }
         cx.notify();
     }
 
-    pub(super) fn slat_dial(
-        &self,
-        angle: u32,
-        width: Rems,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let dark = cx.theme().is_dark();
-        let accent = rgb(if dark { 0xffd55a } else { 0x925000 });
-        let open = self.dial.as_ref().is_some_and(|g| g.angle.is_some());
+    pub(super) fn slat_dial(&self, width: Rems, cx: &Context<Self>) -> impl IntoElement {
         h_flex()
             .id("slat-dial")
             .relative()
             .w(width)
-            .h_9()
-            .justify_between()
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let next = match event.keystroke.key.as_str() {
-                    "left" => angle.saturating_sub(1),
-                    "right" => (angle + 1).min(MAX_SLAT_ANGLE),
-                    _ => return,
-                };
-                if this.dial.is_none() {
-                    this.set_angle(next, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .children(STOPS.map(|(stop, id)| {
-                let active = (angle + 5) / 10 * 10 == stop;
-                let value = if active { angle } else { stop };
-                h_flex()
-                    .flex_1()
-                    .h_full()
-                    .justify_center()
-                    .capture_any_mouse_down(cx.listener(move |this, event, _, cx| {
-                        this.press_dial(stop, event, cx);
-                    }))
-                    .child(
-                        Button::new(id)
-                            .ghost()
-                            .rounded(px(20.))
-                            .size_8()
-                            .px_0()
-                            .when(active, |el| {
-                                el.bg(cx.theme().background)
-                                    .text_color(accent)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .disabled(self.busy)
-                            .accessibility_label(format!("叶片风格 {stop} 度，当前 {angle} 度"))
-                            .label(format!("{value}°"))
-                            // Mouse gestures commit only on release, so Escape cannot
-                            // fall through to the shortcut under the cursor.
-                            .on_click(cx.listener(move |this, event, window, cx| {
-                                if !matches!(event, ClickEvent::Mouse(_)) {
-                                    this.set_angle(stop, window, cx);
-                                }
-                            })),
-                    )
-            }))
-            .when(open, |el| el.child(deferred(dial_face(angle, cx))))
+            .h_8()
+            .px_2()
+            .capture_any_mouse_down(cx.listener(Self::press_dial))
+            .child(
+                Slider::new(&self.perspective)
+                    .accessibility_label("叶片风格")
+                    .disabled(self.busy),
+            )
+            .when_some(self.dial.as_ref().and_then(|g| g.angle), |el, angle| {
+                el.child(dial_face(angle, cx))
+            })
+            .test_support()
     }
 }
 
-fn dial_face(angle: u32, cx: &App) -> impl IntoElement {
-    let gold = rgb(0xffd55a);
+// Project equally spaced grooves on a cylinder. Near the sides the marks
+// appear closer together, thinner, shorter and more softly lit.
+fn groove(offset: f32) -> (f32, f32) {
+    let theta = offset * 0.065;
+    (theta.sin(), theta.cos().max(0.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::groove;
+    #[test]
+    fn grooves_compress_symmetrically_toward_the_ends() {
+        let (center, depth) = groove(0.);
+        assert_eq!((center, depth), (0., 1.));
+        let (edge, edge_depth) = groove(19.);
+        assert_eq!(groove(-19.), (-edge, edge_depth));
+        assert!(edge_depth < depth && edge - groove(18.).0 < groove(1.).0);
+    }
+}
+
+fn dial_face(angle: f32, cx: &App) -> impl IntoElement {
+    let dark = cx.theme().is_dark();
     let face = div()
-        .id("slat-arc")
+        .id("slat-wheel")
         .absolute()
-        .bottom_0()
-        .left_0()
-        .w_full()
-        .h(rems(4.75))
-        .rounded_lg()
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(rgb(0x353539), 0.),
-            linear_color_stop(rgb(0x121214), 1.),
-        ))
-        .border_1()
-        .border_color(rgb(0x414145))
-        .shadow_lg()
-        .flex()
-        .items_end()
-        .justify_center()
-        .pb_2()
+        .inset_0()
+        .bg(cx.theme().group_box)
         .child(
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let radius = bounds.size.width * 0.61;
-                    let center = point(bounds.center().x, bounds.top() + radius + px(6.));
-                    // A lit bevel and an inner shadow separate the rim from the hub.
-                    for (offset, color) in [(3., 0x646466), (-21., 0x0d0d0f)] {
-                        let mut rim = PathBuilder::stroke(px(1.));
-                        let r = radius + px(offset);
-                        for step in -42..=42 {
-                            let theta = step as f32 * 0.02;
-                            let p = point(center.x + r * theta.sin(), center.y - r * theta.cos());
-                            if step == -42 {
-                                rim.move_to(p);
-                            } else {
-                                rim.line_to(p);
-                            }
+                move |bounds, _, window, cx| {
+                    let center = bounds.center();
+                    let radius = bounds.size.width * 0.48;
+                    let ink = cx.theme().foreground;
+                    let phase = angle.rem_euclid(5.);
+                    for i in -24..=29 {
+                        let offset = i as f32 - phase;
+                        let (x, depth) = groove(offset);
+                        if depth < 0.14 {
+                            continue;
                         }
-                        if let Ok(path) = rim.build() {
-                            window.paint_path(path, rgb(color));
-                        }
-                    }
-                    // Rotate the graduated rim under a fixed brass index.
-                    for major in [false, true] {
-                        let mut ticks = PathBuilder::stroke(px(if major { 1.6 } else { 1. }));
-                        for mark in 0..=MAX_SLAT_ANGLE {
-                            if (mark % 5 == 0) != major || mark == angle {
-                                continue;
-                            }
-                            let theta = (mark as f32 - angle as f32) * 0.065;
-                            if theta.abs() > 0.85 {
-                                continue;
-                            }
-                            let at =
-                                |r| point(center.x + r * theta.sin(), center.y - r * theta.cos());
-                            let height = if mark % 10 == 0 {
-                                19.
-                            } else if major {
-                                14.
-                            } else {
-                                8.
-                            };
-                            ticks.move_to(at(radius));
-                            ticks.line_to(at(radius - px(height)));
-                        }
-                        if let Ok(path) = ticks.build() {
-                            window.paint_path(path, rgb(if major { 0xf3f2ef } else { 0x88888e }));
+                        let major = i % 5 == 0;
+                        let height = if major { 0.36 } else { 0.225 };
+                        let half = bounds.size.height * height * (0.6 + 0.4 * depth);
+                        let x = center.x + radius * x;
+                        let mut tick = PathBuilder::stroke(px(0.6 + 1.25 * depth * depth));
+                        tick.move_to(point(x, center.y - half));
+                        tick.line_to(point(x, center.y + half));
+                        if let Ok(path) = tick.build() {
+                            let light = if major { 0.95 } else { 0.64 };
+                            window.paint_path(path, ink.opacity(light * depth));
                         }
                     }
-                    let mut needle = PathBuilder::fill();
-                    let top = bounds.top() + px(5.);
-                    needle.move_to(point(center.x - px(3.5), top));
-                    needle.line_to(point(center.x + px(3.5), top));
-                    needle.line_to(point(center.x, top + px(18.)));
-                    needle.close();
-                    if let Ok(path) = needle.build() {
-                        window.paint_path(path, gold);
+                    let mut index = PathBuilder::stroke(px(2.));
+                    index.move_to(point(center.x, bounds.top() + px(1.)));
+                    index.line_to(point(center.x, bounds.bottom() - px(1.)));
+                    if let Ok(path) = index.build() {
+                        window.paint_path(path, rgb(if dark { 0xff625c } else { 0xe13637 }));
                     }
                 },
             )
-            .absolute()
-            .inset_0(),
+            .size_full(),
         )
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(gold)
-                .child(format!("{angle}°")),
-        );
-    let face = face.test_support();
+        .test_support();
     if cx.reduce_motion() {
         face.into_any_element()
     } else {
         face.with_animation(
             "slat-open",
-            Animation::new(Duration::from_millis(130)),
-            |el, t| el.opacity(t).bottom(px(-6. * (1. - t))),
+            Animation::new(Duration::from_millis(110)),
+            |el, t| el.opacity(t),
         )
         .into_any_element()
     }

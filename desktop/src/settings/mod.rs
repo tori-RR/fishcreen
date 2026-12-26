@@ -454,6 +454,7 @@ struct Settings {
     loading_processes: bool,
     appearance: Picker<ThemeMode>,
     dial: Option<dial::Gesture>,
+    perspective: Entity<SliderState>,
     numbers: Vec<Number>,
     sender: Sender<Event>,
     busy: bool,
@@ -533,7 +534,19 @@ impl Settings {
         let processes = cx.new(|cx| {
             SelectState::new(ProcessChoices::new(vec![]), None, window, cx).searchable(true)
         });
+        let perspective = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(crate::config::MAX_SLAT_ANGLE as f32)
+                .step(1.)
+                .default_value(profile.slat_perspective as f32)
+        });
         let mut subscriptions = vec![
+            cx.subscribe_in(&perspective, window, |this, _, event, window, cx| {
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    this.set_angle(value.round() as u32, window, cx);
+                }
+            }),
             mode_subscription,
             cx.subscribe_in(&monitor, window, |this, _, event, window, cx| {
                 if let SelectEvent::Confirm(Some(id)) = event {
@@ -650,6 +663,7 @@ impl Settings {
             loading_processes: false,
             appearance,
             dial: None,
+            perspective,
             numbers,
             sender,
             busy: false,
@@ -958,6 +972,11 @@ impl Settings {
             });
         }
         let p = Self::profile(draft);
+        let angle = p.slat_perspective as f32;
+        if self.perspective.read(cx).value() != SliderValue::Single(angle) {
+            self.perspective
+                .update(cx, |state, cx| state.set_value(angle, window, cx));
+        }
         if self.blackout_style.read(cx).selected_value() != Some(&p.blackout_style) {
             self.blackout_style.update(cx, |state, cx| {
                 state.set_selected_value(&p.blackout_style, window, cx)
