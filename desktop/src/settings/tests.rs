@@ -734,6 +734,9 @@ fn slat_style_tabs_and_always_visible_angle_dial_stay_in_sync(cx: &mut TestAppCo
         window.within("slat-style").click(0usize, cx);
         window.render_frame(cx);
         assert_eq!(window.find("slat-degrees").label(), Some("0°"));
+        window.within("slat-style").click(1usize, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("slat-degrees").label(), Some("20°"));
     })
     .unwrap();
 }
@@ -984,6 +987,12 @@ fn blackout_method_and_time_follow_each_other_and_feed_preview(cx: &mut TestAppC
         window.render_frame(cx);
         assert!(window.find_all("blackout-fade").is_empty());
         window.within("blackout-style").click(0usize, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("blackout-fade").value(), Some("2.4"));
+        window.within("blackout-kind").click(0usize, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("blackout-fade").value(), Some("0.0"));
+        window.within("blackout-kind").click(1usize, cx);
         window.render_frame(cx);
         assert_eq!(window.find("blackout-fade").value(), Some("2.4"));
         window.click("preview-blackout", cx);

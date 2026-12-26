@@ -25,7 +25,7 @@ impl Settings {
     pub(super) fn set_angle(&mut self, degrees: u32, window: &mut Window, cx: &mut Context<Self>) {
         let mut profile = Self::profile(&self.draft());
         if !self.busy && profile.blackout_style.has_slats() && profile.slat_perspective != degrees {
-            profile.slat_perspective = degrees;
+            profile.set_slat_perspective(degrees);
             self.change_appearance(profile, window, cx);
         }
     }

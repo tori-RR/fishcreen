@@ -81,6 +81,8 @@ pub struct Profile {
     pub brightness_fade_enabled: bool,
     pub blackout_style: BlackoutStyle,
     pub blackout_fade_milliseconds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_blackout_fade_milliseconds: Option<u32>,
     pub slat_count: u32,
     #[serde(
         rename = "slatPerspectiveDegrees",
@@ -88,6 +90,8 @@ pub struct Profile {
         deserialize_with = "read_perspective"
     )]
     pub slat_perspective: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_slat_perspective_degrees: Option<u32>,
     pub slat_brightness: u32,
     pub slat_target_brightness: u32,
     pub slat_close_milliseconds: u32,
@@ -110,8 +114,10 @@ impl Default for Profile {
             brightness_fade_enabled: true,
             blackout_style: BlackoutStyle::Fade,
             blackout_fade_milliseconds: DEFAULT_BLACKOUT_FADE_MS,
+            last_blackout_fade_milliseconds: None,
             slat_count: 16,
             slat_perspective: 0,
+            last_slat_perspective_degrees: None,
             slat_brightness: 0,
             slat_target_brightness: 0,
             slat_close_milliseconds: 3000,
@@ -126,6 +132,8 @@ impl Default for Profile {
 pub struct BlackoutAppearance {
     blackout_style: BlackoutStyle,
     blackout_fade_milliseconds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_blackout_fade_milliseconds: Option<u32>,
     slat_count: u32,
     #[serde(
         rename = "slatPerspectiveDegrees",
@@ -133,6 +141,8 @@ pub struct BlackoutAppearance {
         deserialize_with = "read_perspective"
     )]
     slat_perspective: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_slat_perspective_degrees: Option<u32>,
     slat_brightness: u32,
     slat_target_brightness: u32,
     slat_close_milliseconds: u32,
@@ -142,6 +152,17 @@ impl Default for BlackoutAppearance {
     fn default() -> Self {
         Profile::default().appearance()
     }
+}
+
+// Only store a separate value while the feature is off. A round trip
+// through zero should leave a named preset identical to its saved profile.
+fn set_with_memory(current: &mut u32, last: &mut Option<u32>, next: u32, default: u32) {
+    if next != 0 {
+        *last = None;
+    } else if *current != 0 {
+        *last = (*current != default).then_some(*current);
+    }
+    *current = next;
 }
 
 impl Profile {
@@ -179,8 +200,10 @@ impl Profile {
         BlackoutAppearance {
             blackout_style: self.blackout_style,
             blackout_fade_milliseconds: self.blackout_fade_milliseconds,
+            last_blackout_fade_milliseconds: self.last_blackout_fade_milliseconds,
             slat_count: self.slat_count,
             slat_perspective: self.slat_perspective,
+            last_slat_perspective_degrees: self.last_slat_perspective_degrees,
             slat_brightness: self.slat_brightness,
             slat_target_brightness: self.slat_target_brightness,
             slat_close_milliseconds: self.slat_close_milliseconds,
@@ -190,16 +213,48 @@ impl Profile {
     pub fn with_appearance(mut self, appearance: BlackoutAppearance) -> Self {
         self.blackout_style = appearance.blackout_style;
         self.blackout_fade_milliseconds = appearance.blackout_fade_milliseconds;
+        self.last_blackout_fade_milliseconds = appearance.last_blackout_fade_milliseconds;
         self.slat_count = appearance.slat_count;
         self.slat_perspective = appearance.slat_perspective;
+        self.last_slat_perspective_degrees = appearance.last_slat_perspective_degrees;
         self.slat_brightness = appearance.slat_brightness;
         self.slat_target_brightness = appearance.slat_target_brightness;
         self.slat_close_milliseconds = appearance.slat_close_milliseconds;
         self
     }
 
+    pub fn enable_slat_perspective(&mut self, enabled: bool) {
+        if enabled != (self.slat_perspective > 0) {
+            let degrees = self.last_slat_perspective_degrees.unwrap_or(MAX_SLAT_ANGLE);
+            self.set_slat_perspective(if enabled { degrees } else { 0 });
+        }
+    }
+
+    pub fn set_slat_perspective(&mut self, degrees: u32) {
+        set_with_memory(
+            &mut self.slat_perspective,
+            &mut self.last_slat_perspective_degrees,
+            degrees.min(MAX_SLAT_ANGLE),
+            MAX_SLAT_ANGLE,
+        );
+    }
+
+    pub fn enable_blackout_fade(&mut self, enabled: bool) {
+        if enabled != (self.blackout_fade_milliseconds > 0) {
+            let ms = self
+                .last_blackout_fade_milliseconds
+                .unwrap_or(DEFAULT_BLACKOUT_FADE_MS);
+            self.set_blackout_fade(if enabled { ms } else { 0 });
+        }
+    }
+
     pub fn set_blackout_fade(&mut self, milliseconds: u32) {
-        self.blackout_fade_milliseconds = milliseconds.min(MAX_BLACKOUT_FADE_MS);
+        set_with_memory(
+            &mut self.blackout_fade_milliseconds,
+            &mut self.last_blackout_fade_milliseconds,
+            milliseconds.min(MAX_BLACKOUT_FADE_MS),
+            DEFAULT_BLACKOUT_FADE_MS,
+        );
         self.blackout_style = if milliseconds == 0 {
             BlackoutStyle::Instant
         } else {
@@ -238,6 +293,14 @@ impl Profile {
             self.blackout_style = BlackoutStyle::Blinds;
         }
         self.slat_perspective = self.slat_perspective.min(MAX_SLAT_ANGLE);
+        self.last_slat_perspective_degrees = self
+            .last_slat_perspective_degrees
+            .filter(|v| self.slat_perspective == 0 && (1..MAX_SLAT_ANGLE).contains(v));
+        self.last_blackout_fade_milliseconds = self.last_blackout_fade_milliseconds.filter(|v| {
+            self.blackout_fade_milliseconds == 0
+                && (100..=MAX_BLACKOUT_FADE_MS).contains(v)
+                && *v != DEFAULT_BLACKOUT_FADE_MS
+        });
         self.slat_brightness = self.slat_brightness.min(100);
         self.slat_target_brightness = self.slat_target_brightness.min(self.slat_brightness);
         self.slat_close_milliseconds = self
@@ -1070,6 +1133,61 @@ mod tests {
         p.slat_target_brightness = 110;
         p.normalize();
         assert_eq!((p.slat_brightness, p.slat_target_brightness), (15, 15));
+    }
+
+    #[test]
+    fn inactive_style_values_survive_json_per_screen_and_preset() {
+        let mut settings = AppSettings::default();
+        let mut profile = Profile::daily();
+        profile.set_slat_perspective(15);
+        profile.set_blackout_fade(2400);
+        let original = profile.clone();
+        profile.enable_slat_perspective(false);
+        profile.enable_blackout_fade(false);
+        assert_eq!(profile.slat_perspective, 0);
+        assert!(profile.close_duration().is_zero());
+        settings.builtin_appearance = Some(profile.appearance());
+        settings.mode = Mode::Daily;
+
+        let mut custom = Profile::default();
+        custom.set_slat_perspective(23);
+        custom.set_blackout_fade(1300);
+        custom.set_slat_perspective(0);
+        custom.set_blackout_fade(0);
+        custom.blackout_style = BlackoutStyle::Blinds;
+        settings.presets.push(Preset {
+            id: 7,
+            name: "Test".into(),
+            mode: Mode::Custom,
+            profile: custom,
+        });
+        let mut restored = json_round_trip(&settings);
+        let mut active = restored.get_effective_profile();
+        assert_eq!(active, profile);
+        active.enable_slat_perspective(true);
+        active.enable_blackout_fade(true);
+        assert_eq!(active, original);
+        restored.select_mode(Mode::Movie, None);
+        assert_eq!(
+            restored.get_effective_profile().appearance(),
+            profile.appearance()
+        );
+
+        restored.select_mode(Mode::Custom, Some(7));
+        let mut preset = restored.get_effective_profile();
+        preset.set_blackout_fade(preset.blackout_fade_milliseconds);
+        assert_eq!(preset.blackout_style, BlackoutStyle::Instant);
+        preset.enable_slat_perspective(true);
+        preset.enable_blackout_fade(true);
+        assert_eq!(preset.slat_perspective, 23);
+        assert_eq!(preset.blackout_fade_milliseconds, 1300);
+
+        restored.select_screen("another");
+        let mut fresh = restored.get_effective_profile();
+        fresh.enable_slat_perspective(true);
+        fresh.enable_blackout_fade(true);
+        assert_eq!(fresh.slat_perspective, MAX_SLAT_ANGLE);
+        assert_eq!(fresh.blackout_fade_milliseconds, DEFAULT_BLACKOUT_FADE_MS);
     }
 
     #[test]

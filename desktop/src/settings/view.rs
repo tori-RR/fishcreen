@@ -841,9 +841,7 @@ impl Settings {
                     rows.push(row("叶片风格", None, h_flex()
                         .gap_3().justify_between().flex_shrink_0()
                         .child(slat_sketch(angle))
-                        .child(segments("slat-style", ["垂直", "立体"], angle > 0, |profile, perspective| {
-                            profile.slat_perspective = if perspective { crate::config::MAX_SLAT_ANGLE } else { 0 };
-                        })), compact));
+                        .child(segments("slat-style", ["垂直", "立体"], angle > 0, Profile::enable_slat_perspective)), compact));
                     let degrees = format!("{angle}°");
                     rows.push(row("视角", None, h_flex()
                         .gap_3().justify_between().flex_shrink_0()
@@ -861,9 +859,7 @@ impl Settings {
                     rows.push(row(
                         "黑屏方式",
                         None,
-                        segments("blackout-kind", ["直接黑屏", "渐变黑屏"], p.blackout_style == BlackoutStyle::Fade, |profile, fade| {
-                            profile.set_blackout_fade(if fade { crate::config::DEFAULT_BLACKOUT_FADE_MS } else { 0 });
-                        }),
+                        segments("blackout-kind", ["直接黑屏", "渐变黑屏"], p.blackout_style == BlackoutStyle::Fade, Profile::enable_blackout_fade),
                         false,
                     ));
                     rows.push(number(Field::BlackoutFade));
