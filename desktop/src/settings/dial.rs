@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::MAX_SLAT_ANGLE;
 use gpui_kit::{
-    base::TestSupportExt,
+    base::{spring, Slider as BaseSlider, SliderIndicator, Spring, TestSupportExt},
     component::{h_flex, ActiveTheme},
     prelude::FluentBuilder,
 };
@@ -13,6 +13,7 @@ pub(super) struct Gesture {
     track: Bounds<Pixels>,
     origin: Point<Pixels>,
     angle: Option<f32>,
+    wheel: bool,
     _hold: Task<()>,
 }
 
@@ -32,7 +33,7 @@ impl Settings {
         }
     }
 
-    fn press_dial(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn press_dial(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || event.button != MouseButton::Left {
             return;
         }
@@ -40,16 +41,18 @@ impl Settings {
         if track.size.width <= px(0.) {
             return;
         }
-        // Defer seeking until mouse-up. A hold anywhere on the track should
-        // enter fine adjustment without first jumping to the pointer.
+        // A short press chooses a label on release. Moving first grabs the
+        // capsule, while a stationary hold switches to the fine wheel.
         cx.stop_propagation();
+        window.focus(&self.perspective_focus, cx);
         let hold = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(280))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(g) = &mut this.dial {
-                    g.angle.get_or_insert(g.start);
+                if let Some(g) = this.dial.as_mut().filter(|g| g.angle.is_none()) {
+                    g.wheel = true;
+                    g.angle = Some(g.start);
                     cx.notify();
                 }
             });
@@ -59,6 +62,7 @@ impl Settings {
             track,
             origin: event.position,
             angle: None,
+            wheel: false,
             _hold: hold,
         });
         cx.notify();
@@ -81,15 +85,10 @@ impl Settings {
             return;
         }
         let max = MAX_SLAT_ANGLE as f32;
-        if g.angle.is_none() {
-            // A direct drag on the bare track seeks like the other sliders.
-            // Grabbing the thumb (or holding first) retains its initial offset.
-            let thumb = g.track.left() + g.track.size.width * (g.start / max);
-            if (g.origin.x - thumb).abs() > px(8.) {
-                g.start = (g.origin.x - g.track.left()) / g.track.size.width * max;
-            }
-        }
-        let angle = (g.start + dx / g.track.size.width * max).clamp(0., max);
+        // The capsule occupies half the track. The fine wheel uses the
+        // entire width for the same range, at half the sensitivity.
+        let travel = g.track.size.width * if g.wheel { 1. } else { 0.5 };
+        let angle = (g.start + dx / travel * max).clamp(0., max);
         if g.angle != Some(angle) {
             g.angle = Some(angle);
             cx.notify();
@@ -111,32 +110,81 @@ impl Settings {
         } else if (event.position.x - g.origin.x).abs() < px(4.)
             && (event.position.y - g.origin.y).abs() < px(6.)
         {
-            let fraction = (g.origin.x - g.track.left()) / g.track.size.width;
-            self.set_angle(
-                (fraction.clamp(0., 1.) * MAX_SLAT_ANGLE as f32).round() as u32,
-                window,
-                cx,
-            );
+            let stop = if g.origin.x < g.track.center().x {
+                0
+            } else {
+                MAX_SLAT_ANGLE
+            };
+            self.set_angle(stop, window, cx);
         }
         cx.notify();
     }
 
     pub(super) fn slat_dial(&self, width: Rems, cx: &Context<Self>) -> impl IntoElement {
+        let drag = self.dial.as_ref().and_then(|g| g.angle);
+        let angle = drag.unwrap_or_else(|| self.perspective.read(cx).value().end());
+        let track = SliderIndicator::new(&self.perspective)
+            .relative()
+            .size_full()
+            .flex()
+            .items_center()
+            .child(Selection {
+                fraction: angle / MAX_SLAT_ANGLE as f32,
+                tracking: drag.is_some(),
+            })
+            .children(
+                ["垂直", "立体"]
+                    .map(|label| h_flex().flex_1().justify_center().text_sm().child(label)),
+            );
         h_flex()
             .id("slat-dial")
             .relative()
             .w(width)
             .h_8()
-            .px_2()
             .capture_any_mouse_down(cx.listener(Self::press_dial))
             .child(
-                Slider::new(&self.perspective)
+                BaseSlider::new(&self.perspective)
+                    .size_full()
+                    .p_1()
+                    .rounded_full()
+                    .bg(cx.theme().tab_bar_segmented)
+                    .track_focus(&self.perspective_focus.clone().tab_stop(!self.busy))
                     .accessibility_label("叶片风格")
-                    .disabled(self.busy),
+                    .disabled(self.busy)
+                    .child(track),
             )
-            .when_some(self.dial.as_ref().and_then(|g| g.angle), |el, angle| {
+            .when(self.dial.as_ref().is_some_and(|g| g.wheel), |el| {
                 el.child(dial_face(angle, cx))
             })
+            .when(self.busy, |el| el.opacity(0.6))
+            .test_support()
+    }
+}
+
+#[derive(IntoElement)]
+struct Selection {
+    fraction: f32,
+    tracking: bool,
+}
+
+impl RenderOnce for Selection {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let motion = if self.tracking || cx.reduce_motion() {
+            Spring::new(Duration::ZERO)
+        } else {
+            cx.theme().motion_tokens().spring_move
+        };
+        let offset = spring("slat-position", self.fraction, motion, window, cx);
+        div()
+            .id("slat-selection")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(relative(offset.clamp(0., 1.) * 0.5))
+            .w(relative(0.5))
+            .rounded_full()
+            .bg(cx.theme().background)
+            .shadow_sm()
             .test_support()
     }
 }
