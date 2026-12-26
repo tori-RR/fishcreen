@@ -149,25 +149,17 @@ impl Settings {
                     .child(
                         Button::new(id)
                             .ghost()
-                            .compact()
                             .rounded(px(20.))
                             .size_8()
+                            .px_0()
+                            .when(active, |el| {
+                                el.bg(cx.theme().background)
+                                    .text_color(accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
                             .disabled(self.busy)
                             .accessibility_label(format!("叶片风格 {stop} 度，当前 {angle} 度"))
-                            .child(
-                                div()
-                                    .size_8()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .when(active, |el| {
-                                        el.bg(cx.theme().background)
-                                            .text_color(accent)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                    })
-                                    .child(format!("{value}°")),
-                            )
+                            .label(format!("{value}°"))
                             // Mouse gestures commit only on release, so Escape cannot
                             // fall through to the shortcut under the cursor.
                             .on_click(cx.listener(move |this, event, window, cx| {
