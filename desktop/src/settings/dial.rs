@@ -191,8 +191,9 @@ impl RenderOnce for Selection {
 
 // Project equally spaced grooves on a cylinder. Near the sides the marks
 // appear closer together, thinner, shorter and more softly lit.
-fn groove(offset: f32) -> (f32, f32) {
-    let theta = offset * 0.065;
+fn groove(index: i32, angle: f32) -> (f32, f32) {
+    // Dragging right increases the angle and carries each mark to the right.
+    let theta = (index as f32 + angle) * 0.065;
     (theta.sin(), theta.cos().max(0.))
 }
 
@@ -200,12 +201,21 @@ fn groove(offset: f32) -> (f32, f32) {
 mod tests {
     use super::groove;
     #[test]
+    fn the_same_major_mark_follows_the_drag_across_a_five_degree_boundary() {
+        let left = groove(-25, 24.75).0;
+        let center = groove(-25, 25.).0;
+        let right = groove(-25, 25.25).0;
+        assert!(left < center && center < right);
+        assert_eq!(center, 0.);
+    }
+
+    #[test]
     fn grooves_compress_symmetrically_toward_the_ends() {
-        let (center, depth) = groove(0.);
+        let (center, depth) = groove(0, 0.);
         assert_eq!((center, depth), (0., 1.));
-        let (edge, edge_depth) = groove(19.);
-        assert_eq!(groove(-19.), (-edge, edge_depth));
-        assert!(edge_depth < depth && edge - groove(18.).0 < groove(1.).0);
+        let (edge, edge_depth) = groove(19, 0.);
+        assert_eq!(groove(-19, 0.), (-edge, edge_depth));
+        assert!(edge_depth < depth && edge - groove(18, 0.).0 < groove(1, 0.).0);
     }
 }
 
@@ -223,10 +233,9 @@ fn dial_face(angle: f32, cx: &App) -> impl IntoElement {
                     let center = bounds.center();
                     let radius = bounds.size.width * 0.48;
                     let ink = cx.theme().foreground;
-                    let phase = angle.rem_euclid(5.);
-                    for i in -24..=29 {
-                        let offset = i as f32 - phase;
-                        let (x, depth) = groove(offset);
+                    let nearest = -angle.round() as i32;
+                    for i in nearest - 24..=nearest + 24 {
+                        let (x, depth) = groove(i, angle);
                         if depth < 0.14 {
                             continue;
                         }

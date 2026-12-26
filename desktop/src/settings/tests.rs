@@ -771,6 +771,19 @@ fn slat_dial_taps_drags_and_discards_a_cancelled_hold(cx: &mut TestAppContext) {
             window.find("slat-wheel").bounds(),
             window.find("slat-dial").bounds()
         );
+        let track = view.read(cx).perspective.read(cx).bounds();
+        for (dx, expected) in [(0.1, 31), (-0.1, 23)] {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: position + point(track.size.width * dx, px(0.)),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).dial_angle(0), expected);
+        }
         window.press("escape", cx);
         window.dispatch_event(
             PlatformInput::MouseUp(MouseUpEvent {
