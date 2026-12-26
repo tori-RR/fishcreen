@@ -27,14 +27,19 @@ try {
         if ($running.Count -gt 0) {
             throw "fishcreen is running at $destination. Exit it before replacing the executable."
         }
+        $backup = $null
         if (Test-Path -LiteralPath $destination) {
             $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-            Copy-Item -LiteralPath $destination -Destination "$destination.$stamp.bak"
+            $backup = "$destination.$stamp.bak"
+            [IO.File]::Copy($destination, $backup, $false)
         }
         Copy-Item -LiteralPath $artifact -Destination $destination -Force
         $sourceHash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash
         $deployedHash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash
         if ($sourceHash -ne $deployedHash) { throw 'Deployed executable hash mismatch.' }
+        if ($backup -and (Split-Path -Parent $destination) -eq (Join-Path $projectRoot '.build')) {
+            & (Join-Path $projectRoot 'scripts\trim-backups.ps1') -LatestBackup $backup
+        }
     }
     Get-Item -LiteralPath $destination | Select-Object FullName,Length,LastWriteTime
     if ($Launch -or $Preview) {
