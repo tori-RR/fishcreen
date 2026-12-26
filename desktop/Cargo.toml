@@ -27,7 +27,7 @@ windows-sys = { version = "0.61", features = [
 
 [profile.release]
 opt-level = "s"
-lto = false
+lto = true
 codegen-units = 16
 strip = true
 panic = "unwind"
