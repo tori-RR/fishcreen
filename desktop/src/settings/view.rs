@@ -195,7 +195,27 @@ impl Settings {
                             .flex_shrink_0()
                             .h(rems(1.125))
                             .gap_1()
-                            .child(hint(env!("CARGO_PKG_VERSION"), cx))
+                            .child(
+                                Button::new("check-release")
+                                    .ghost()
+                                    .xsmall()
+                                    .min_w(rems(2.5))
+                                    .when(!self.checking_release, |button| {
+                                        button.label(env!("CARGO_PKG_VERSION"))
+                                    })
+                                    .text_color(cx.theme().muted_foreground)
+                                    .accessibility_label(if self.checking_release {
+                                        "正在检查更新"
+                                    } else {
+                                        concat!("检查更新，当前版本 ", env!("CARGO_PKG_VERSION"))
+                                    })
+                                    .tooltip("检查 GitHub 更新")
+                                    .loading(self.checking_release)
+                                    .disabled(self.checking_release)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.check_release(window, cx)
+                                    })),
+                            )
                             .child(
                                 Button::new("github")
                                     .icon(IconName::Github)

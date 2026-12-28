@@ -1844,6 +1844,7 @@ dependencies = [
  "ico",
  "raw-window-handle",
  "resvg",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

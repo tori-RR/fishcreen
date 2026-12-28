@@ -28,6 +28,7 @@ use windows_sys::Win32::{
 
 pub mod appearance;
 pub mod apps;
+pub mod github;
 pub mod keyboard;
 mod overlay;
 pub mod picker;

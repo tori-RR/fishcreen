@@ -1574,7 +1574,14 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         for id in [
-            "monitor", "mode", "github", "restore", "cancel", "apply", "save",
+            "monitor",
+            "mode",
+            "check-release",
+            "github",
+            "restore",
+            "cancel",
+            "apply",
+            "save",
         ] {
             let node = window.find(id);
             assert!(node.visible(), "{id}");
@@ -1594,6 +1601,12 @@ fn minimum_window_keeps_actions_visible(cx: &mut TestAppContext) {
         assert!(window.find("preview-blackout").bounds().right() < style.left());
         assert_eq!((mode.left(), mode.right()), (screen.left(), screen.right()));
         assert!(window.find("add-preset").bounds().right() <= px(420.));
+        let version = window.find("check-release");
+        assert_eq!(
+            version.label(),
+            Some(concat!("检查更新，当前版本 ", env!("CARGO_PKG_VERSION")))
+        );
+        assert!(version.bounds().right() <= window.find("github").bounds().left());
         assert!(window.find("github").bounds().right() < window.find("restore").bounds().left());
         window.click("github", cx);
     })

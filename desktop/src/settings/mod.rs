@@ -4,6 +4,7 @@ mod hover_label;
 use hover_label::HoverLabel;
 mod presets;
 use presets::{ModeChoice, PresetEdit};
+mod release;
 mod scroll;
 pub(crate) mod theme;
 mod view;
@@ -488,6 +489,7 @@ struct Settings {
     numbers: Vec<Number>,
     sender: Sender<Event>,
     busy: bool,
+    checking_release: bool,
     error: Option<String>,
     feedback: Option<(&'static str, Task<()>)>,
     logo: Arc<Image>,
@@ -678,6 +680,7 @@ impl Settings {
             numbers,
             sender,
             busy: false,
+            checking_release: false,
             error: None,
             feedback: None,
             focus,
