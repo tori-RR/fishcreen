@@ -121,9 +121,10 @@ impl Settings {
         Some(
             div()
                 .absolute()
-                .inset_0()
+                .top_0()
+                .left_0()
+                .w_full()
                 .flex()
-                .items_center()
                 .justify_center()
                 .child(toast),
         )
@@ -184,7 +185,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn release_notice_centers_and_waits_three_seconds_after_hover(cx: &mut TestAppContext) {
+    fn release_notice_centers_below_header_and_waits_three_seconds_after_hover(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
@@ -239,9 +242,10 @@ mod tests {
             view.update(cx, |s, cx| s.show_release(Ok(newer.clone()), cx));
             window.render_frame(cx);
             assert_eq!(message(cx).as_ref(), format!("发现版本 {newer}"));
-            let center = window.find("release-notice").bounds().center();
-            assert!((center.x - px(210.)).abs() <= px(1.));
-            assert!((center.y - px(260.)).abs() <= px(1.));
+            let notice = window.find("release-notice").bounds();
+            assert!((notice.center().x - px(210.)).abs() <= px(1.));
+            assert!(notice.top() >= window.find("restore").bounds().bottom());
+            assert!(notice.top() < window.find("monitor").bounds().top());
             assert_eq!(window.find("open-release").label(), Some("查看"));
         })
         .unwrap();

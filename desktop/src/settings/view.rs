@@ -1025,7 +1025,8 @@ impl Render for Settings {
                                     .child(column().child(self.content(compact, cx))),
                             ),
                     )
-                    .vertical_scrollbar(&self.scroll.handle),
+                    .vertical_scrollbar(&self.scroll.handle)
+                    .children(self.release_notice(cx)),
             )
             .child(
                 div()
@@ -1034,7 +1035,6 @@ impl Render for Settings {
                     .border_color(cx.theme().border)
                     .child(column().child(self.footer(compact, cx))),
             )
-            .children(self.release_notice(cx))
     }
 }
 
