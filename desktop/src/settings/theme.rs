@@ -31,9 +31,6 @@ pub(super) fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
         theme.font_size = px(16.);
         theme.radius = px(8.);
         theme.radius_lg = px(14.);
-        // Clear the settings header (size_12 logo and py_5 on both sides).
-        theme.notification.margins.top = theme.font_size * 5.5;
-        theme.notification.width = px(320.);
         let c = &mut theme.colors;
         c.background = color(0x101010, 0xf7f7f7);
         c.group_box = color(0x1c1c1c, 0xffffff);

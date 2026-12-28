@@ -209,12 +209,10 @@ impl Settings {
                                     } else {
                                         concat!("检查更新，当前版本 ", env!("CARGO_PKG_VERSION"))
                                     })
-                                    .tooltip("检查 GitHub 更新")
+                                    .tooltip("检查更新")
                                     .loading(self.checking_release)
                                     .disabled(self.checking_release)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.check_release(window, cx)
-                                    })),
+                                    .on_click(cx.listener(|this, _, _, cx| this.check_release(cx))),
                             )
                             .child(
                                 Button::new("github")
@@ -222,7 +220,6 @@ impl Settings {
                                     .small()
                                     .ghost()
                                     .accessibility_label("打开 fishcreen 的 GitHub 项目主页")
-                                    .tooltip("在 GitHub 查看 fishcreen")
                                     .on_click(|_, _, cx| {
                                         cx.open_url("https://github.com/tori-RR/fishcreen")
                                     }),
@@ -1037,6 +1034,7 @@ impl Render for Settings {
                     .border_color(cx.theme().border)
                     .child(column().child(self.footer(compact, cx))),
             )
+            .children(self.release_notice(cx))
     }
 }
 
