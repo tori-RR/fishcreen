@@ -45,7 +45,3 @@ default-features = false
 
 [dev-dependencies.ico]
 version = "0.6"
-
-# Restart frame scheduling after showing or restoring a Windows window.
-[patch.crates-io]
-gpui-fast-windows = { path = "vendor/gpui-fast-windows" }

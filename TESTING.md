@@ -1,11 +1,11 @@
 # 构建和验证
 
-Windows x64 使用 Rust stable MSVC、Visual Studio C++ Build Tools、Windows SDK 和 Git。首次构建需要从 crates.io 和 GitHub 解析锁定的依赖。fishcreen 通过 GPUI Kit 的 `gpui-fast` feature 使用 GPUI-Fast 0.1.23 和 D3D11。用 `cargo tree` 核对本次目标实际启用的后端，锁文件也包含其他平台的可选依赖。
+Windows x64 使用 Rust stable MSVC、Visual Studio C++ Build Tools、Windows SDK 和 Git。首次构建需要从 crates.io 和 GitHub 解析锁定的依赖。fishcreen 通过 GPUI Kit 的 `gpui-fast` feature 使用 GPUI-Fast 0.1.25 和 D3D11。升级时一起检查 `gpui-fast` 和所有 `gpui-fast-*` 包。只更新主包可能保留旧的 Windows 后端。
 
 ```powershell
 .\check.ps1 -NoBuild
 .\build.ps1 -Preview
-cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
+cargo tree --manifest-path desktop/Cargo.toml --locked -e normal,features -i gpui-fast-windows
 ```
 
 默认构建目录为仓库根目录的 `.build\`，整个目录由 Git 忽略。从仓库根目录或 `desktop\` 运行 Cargo 时，[项目配置](.cargo/config.toml)将编译缓存和原始产物放在 `.build\target\`。显式设置 `CARGO_TARGET_DIR` 可以覆盖此路径。
@@ -43,15 +43,13 @@ cargo tree --manifest-path desktop/Cargo.toml --locked -i gpui-fast-windows
 
 使用真实设备时，先保留一块未启用的屏幕。跨屏移动鼠标，确认离屏延迟和返回恢复互相独立。比较各屏幕原亮度与停用、退出后的读数。断开其中一块屏幕，检查其他屏幕仍能工作，重新连接后核对设备身份和恢复值。
 
-## Windows 窗口显示与帧唤醒补丁
+## Windows 窗口显示与帧唤醒
 
-`desktop/vendor/gpui-fast-windows` 来自 crates.io 的 0.1.23 发布包，省略包内 Cargo.lock，保留原许可。发布包 SHA-256 为 `990758fb623aff96f8d097d103cd41e6ad1c6538ae9399c8d3346b0b99a703ab`。
+Windows 后端使用 crates.io 发布包。GPUI-Fast 在窗口恢复可见时重新调度延迟的帧请求，详见[上游修复](https://github.com/longbridge/gpui-fast/pull/268)。窗口已可见但点击后画面停滞时，按上面的「界面验收」复测重绘。
 
-以 `-WindowStyle Hidden` 启动时，Windows 可能用 `STARTUPINFO` 的 `SW_HIDE` 覆盖首次 `ShowWindow`。本地补丁在首次显示后检查 `IsWindowVisible`，仍隐藏时按原显示命令重试一次。再次激活已有窗口时，最小化窗口沿用 `SW_RESTORE`，隐藏窗口用 `SW_SHOW` 显示。首次显示、重新显示隐藏窗口和最小化恢复绘制回调后都会调用 `FrameRequest::start`，防止不可见时留下的 pending 请求阻止再次唤醒。
+以 `-WindowStyle Hidden` 启动时，Windows 可能用 `STARTUPINFO` 的 `SW_HIDE` 覆盖首次 `ShowWindow`。`desktop/src/settings/mod.rs` 在预览或设置窗口打开后、从托盘再次激活已有窗口前检查 `IsWindowVisible`。只对仍隐藏的目标窗口调用一次 `ShowWindowAsync(SW_SHOW)`。最小化还原由 GPUI 处理。日常仅驻留托盘时正常启动并省略 `--settings`。
 
 - 在 Windows 交互桌面运行 `.\scripts\test-hidden-start.ps1`，默认测试 `.build\target\release\fishcreen.exe`。用 `-Executable` 指定其他构建。脚本以 Hidden 启动独立预览，要求 10 秒内出现可响应的可见窗口，结束时关闭该预览。
 - 验收托盘时使用独立测试环境，确保没有同名互斥锁的常驻实例。以 Hidden 启动且不传 `--settings`，确认只出现托盘图标。右键选择「设置」，确认窗口可见。分别在隐藏、最小化和关闭窗口后左键单击托盘，确认前两次恢复同一窗口，关闭后可重新创建窗口。
-
-升级时核对上游是否已处理这些路径，移除 Cargo 的路径补丁后重复上述验收。
 
 自动测试使用合成数据、临时目录和无头窗口。实际 DDC、亮度恢复、热插拔、睡眠唤醒、混合 DPI 与系统启动仍需在对应硬件和桌面环境验收。

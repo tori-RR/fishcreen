@@ -25,7 +25,9 @@ use gpui_kit::{
     },
     *,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{sync::Arc, time::Duration};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindowAsync, SW_SHOW};
 
 gpui_kit::actions!(fishcreen, [Apply]);
 pub fn bind_keys(cx: &mut App) {
@@ -41,6 +43,31 @@ fn options(cx: &App) -> WindowOptions {
         window_min_size: Some(size(px(420.), px(520.))),
         ..Default::default()
     }
+}
+
+// STARTUPINFO can override GPUI's first ShowWindow with SW_HIDE. Only retry
+// explicit opens, leaving minimization and frame scheduling to GPUI.
+fn show_if_hidden(window: &Window) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    if let RawWindowHandle::Win32(win) = handle.as_raw() {
+        let hwnd = win.hwnd.get() as _;
+        // Borrow the live HWND and post the show so it cannot reenter this update.
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                ShowWindowAsync(hwnd, SW_SHOW);
+            }
+        }
+    }
+}
+
+async fn finish_open(
+    opening: Task<gpui_kit::Result<(AnyWindowHandle, Entity<Settings>)>>,
+    cx: &mut AsyncApp,
+) -> gpui_kit::Result<()> {
+    let (handle, _) = opening.await?;
+    handle.update(cx, |_, window, _| show_if_hidden(window))
 }
 
 pub(crate) fn sample() -> Snapshot {
@@ -98,7 +125,7 @@ pub fn preview(cx: &mut App) {
         cx.new(|cx| Settings::new(initial, false, tx, window, cx))
     });
     cx.spawn(async move |cx| {
-        if let Err(error) = opening.await {
+        if let Err(error) = finish_open(opening, cx).await {
             eprintln!("{error}");
             cx.update(|cx| cx.quit());
             return;
@@ -137,7 +164,10 @@ pub async fn show(
 ) -> Result<(), String> {
     if let Some(handle) = cx.update(|cx| cx.windows().first().copied()) {
         return handle
-            .update(cx, |_, window, _| window.activate_window())
+            .update(cx, |_, window, _| {
+                show_if_hidden(window);
+                window.activate_window();
+            })
             .map_err(|e| e.to_string());
     }
     engine.refresh_monitors(false);
@@ -182,7 +212,7 @@ pub async fn show(
             settings
         })
     });
-    opening.await.map(|_| ()).map_err(|e| e.to_string())
+    finish_open(opening, cx).await.map_err(|e| e.to_string())
 }
 
 #[derive(Default, Clone, PartialEq)]
