@@ -1,7 +1,7 @@
 <div align="center">
   <h1><img src="assets/readme-header.svg" width="256" height="140" alt="Fishcreen" /></h1>
   <p>
-    <a href="https://github.com/tori-RR/fishcreen/releases/latest/download/fishcreen.zip" title="下载最新版 fishcreen（ZIP）"><code>v2.0.2</code></a><br />
+    <a href="https://github.com/tori-RR/fishcreen/releases/latest/download/fishcreen.zip" title="下载最新版 fishcreen（ZIP）"><code>v2.0.3</code></a><br />
     轻量的 Windows 多屏工具，可为每台显示器单独设置离屏调光和空闲熄屏。
   </p>
 </div>
