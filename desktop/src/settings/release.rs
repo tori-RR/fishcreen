@@ -1,15 +1,16 @@
 use super::Settings;
 use crate::native;
 use gpui_kit::{
-    base::{Toast, ToastTransitionStatus},
+    base::{Toast, ToastMotion, ToastTransitionStatus},
     component::{
+        animation::cubic_bezier,
         button::{Button, ButtonVariants},
         ActiveTheme, Icon, IconName, Sizable,
     },
-    div,
+    div, hsla,
     prelude::FluentBuilder,
-    rems, AppContext, Context, Div, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Task,
+    px, rems, Animation, AnimationExt, AppContext, BoxShadow, Context, Div, Instant,
+    InteractiveElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Task,
 };
 use semver::Version;
 use serde::Deserialize;
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 const RELEASE_PAGE: &str = "https://github.com/tori-RR/fishcreen/releases/latest";
 const INVALID_RELEASE: &str = "无法识别 GitHub 返回的正式版信息";
+const HOLD: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 struct Release {
@@ -45,13 +47,50 @@ enum ReleaseStatus {
 pub(super) struct ReleaseNotice {
     message: SharedString,
     status: ReleaseStatus,
+    settled_at: Instant,
+    closing: bool,
     expires: Option<Task<()>>,
 }
 
+fn animate_notice(toast: Toast, opacity: f32) -> Toast {
+    // Match GPUI Kit's toast shadow without a dark rectangle during the fade.
+    let ink = hsla(0., 0., 0., 0.1 * opacity.powi(3));
+    toast
+        .top(px(-96. * (1. - opacity)))
+        .opacity(opacity)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(10.), ink)
+                .blur_radius(px(7.5))
+                .spread_radius(px(-3.)),
+            BoxShadow::new(px(0.), px(4.), ink)
+                .blur_radius(px(3.))
+                .spread_radius(px(-4.)),
+        ])
+}
+
 impl Settings {
-    fn notice_timer(cx: &mut Context<Self>) -> Task<()> {
+    fn notice_timer(settled_at: Instant, cx: &mut Context<Self>) -> Task<()> {
+        // A toast sliding past the pointer on the version button can briefly hover.
+        let delay = settled_at.saturating_duration_since(cx.background_executor().now()) + HOLD;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
+            cx.background_executor().timer(delay).await;
+            let Ok(animate) = this.update(cx, |this, cx| {
+                if cx.reduce_motion() {
+                    return false;
+                }
+                if let Some(notice) = &mut this.release_notice {
+                    notice.closing = true;
+                    cx.notify();
+                }
+                true
+            }) else {
+                return;
+            };
+            if animate {
+                cx.background_executor()
+                    .timer(ToastMotion::sonner().exit_duration)
+                    .await;
+            }
             let _ = this.update(cx, |this, cx| {
                 this.release_notice = None;
                 cx.notify();
@@ -69,24 +108,48 @@ impl Settings {
             Ok(_) => ("已是最新".into(), ReleaseStatus::Current),
             Err(message) => (message.into(), ReleaseStatus::Failed),
         };
+        let enter = if cx.reduce_motion() {
+            Duration::ZERO
+        } else {
+            ToastMotion::sonner().duration
+        };
+        let settled_at = cx.background_executor().now() + enter;
         self.release_notice = Some(ReleaseNotice {
             message,
             status,
-            expires: Some(Self::notice_timer(cx)),
+            settled_at,
+            closing: false,
+            expires: Some(Self::notice_timer(settled_at, cx)),
         });
         cx.notify();
     }
 
     pub(super) fn release_notice(&self, cx: &Context<Self>) -> Option<Div> {
         let notice = self.release_notice.as_ref()?;
+        let closing = notice.closing;
+        let motion = ToastMotion::sonner();
+        let (id, duration, phase) = if closing {
+            (
+                "release-exit",
+                motion.exit_duration,
+                ToastTransitionStatus::Ending,
+            )
+        } else {
+            (
+                "release-enter",
+                motion.duration,
+                ToastTransitionStatus::Present,
+            )
+        };
         let (icon, color) = match notice.status {
             ReleaseStatus::Current => (IconName::CircleCheck, cx.theme().success),
             ReleaseStatus::Failed => (IconName::CircleX, cx.theme().danger),
             ReleaseStatus::Available => (IconName::Info, cx.theme().info),
         };
         let toast = Toast::new("release-notice")
-            .transition_status(ToastTransitionStatus::Present)
+            .transition_status(phase)
             .occlude()
+            .relative()
             .flex()
             .items_center()
             .gap_3()
@@ -99,11 +162,10 @@ impl Settings {
             .rounded(cx.theme().radius_lg)
             .border_1()
             .border_color(cx.theme().border)
-            .shadow_lg()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if let Some(notice) = &mut this.release_notice {
+                if let Some(notice) = this.release_notice.as_mut().filter(|n| !n.closing) {
                     // Dropping the task cancels it. Leaving starts a fresh three seconds.
-                    notice.expires = (!hovered).then(|| Self::notice_timer(cx));
+                    notice.expires = (!hovered).then(|| Self::notice_timer(notice.settled_at, cx));
                 }
             }))
             .child(Icon::new(icon).text_color(color))
@@ -117,7 +179,14 @@ impl Settings {
                         .label("查看")
                         .on_click(|_, _, cx| cx.open_url(RELEASE_PAGE)),
                 )
-            });
+            })
+            .with_animation(
+                id,
+                Animation::new(duration).with_easing(cubic_bezier(0.25, 0.1, 0.25, 1.)),
+                move |toast, progress| {
+                    animate_notice(toast, if closing { 1. - progress } else { progress })
+                },
+            );
         Some(
             div()
                 .absolute()
@@ -182,6 +251,47 @@ mod tests {
         ] {
             assert_eq!(stable_version(body.as_bytes()), Err(INVALID_RELEASE));
         }
+    }
+
+    #[gpui_kit::test]
+    fn release_notice_slides_in_holds_and_slides_out(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(false);
+        });
+        let handle = cx.open_window(size(px(572.), px(850.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = Settings::new(
+                    super::super::sample(),
+                    false,
+                    async_channel::unbounded().0,
+                    window,
+                    cx,
+                );
+                view.show_release(Ok(Version::new(3, 0, 0)), cx);
+                view
+            });
+            Root::new(view, window, cx)
+        });
+        let frame = |cx: &mut TestAppContext, ms| {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("release-notice").map(|n| n.bounds().top())
+            })
+            .unwrap()
+        };
+        cx.run_until_parked();
+        let start = frame(cx, 0).unwrap();
+        let entering = frame(cx, 200).unwrap();
+        let settled = frame(cx, 200).unwrap();
+        assert!(start < entering && entering < settled);
+        assert_eq!(settled - start, px(96.));
+        assert_eq!(frame(cx, 2999), Some(settled));
+        assert_eq!(frame(cx, 1), Some(settled));
+        let leaving = frame(cx, 100).unwrap();
+        assert!(start < leaving && leaving < settled);
+        assert_eq!(frame(cx, 100), None);
     }
 
     #[gpui_kit::test]
